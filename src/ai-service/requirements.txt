@@ -1,0 +1,35 @@
+# ============================================================
+# AI Service — dependencies
+#
+# YÊU CẦU: Python 3.12  (KHÔNG dùng 3.13/3.14 — chưa có wheel tương thích
+#                        cho insightface/onnxruntime ở các bản đó)
+#
+# Cài (CPU, mặc định):
+#   py -3.12 -m venv venv
+#   venv\Scripts\python -m pip install -r requirements.txt
+#
+# Đã kiểm thử OK với bộ phiên bản dưới đây (CPU, Windows, Python 3.12.10).
+# ============================================================
+
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+python-dotenv==1.0.1
+
+# Nhận diện khuôn mặt — insightface kéo theo: numpy>=2, opencv-python, onnx, scikit-image
+insightface==1.0.1
+numpy==2.5.0
+Pillow==10.3.0
+scikit-learn==1.5.0
+
+# ONNX Runtime — bản CPU (numpy 2 compatible)
+onnxruntime==1.27.0
+# >>> Dùng GPU (NVIDIA + CUDA): GỠ dòng onnxruntime ở trên, thay bằng:
+#     onnxruntime-gpu==1.27.0
+#     và đặt GPU_DEVICE_ID=0 trong .env (mặc định -1 = CPU)
+
+# ============================================================
+# Anti-Spoofing (TÙY CHỌN) — chỉ cần khi ANTI_SPOOFING_REQUIRED=true.
+# Cài thêm PyTorch (bản CPU cho nhẹ):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# rồi chạy: python setup_anti_spoofing.py  (xem README.md)
+# ============================================================

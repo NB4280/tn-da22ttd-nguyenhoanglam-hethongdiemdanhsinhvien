@@ -1,0 +1,88 @@
+# ==========================================
+# TÀI LIỆU & HƯỚNG DẪN NỘI BỘ
+# ==========================================
+docs/
+src/HUONG_DAN*.md
+src/ROADMAP.md
+src/roadmap*.md
+src/test.js
+
+# ==========================================
+# BIẾN MÔI TRƯỜNG (CREDENTIALS)
+# ==========================================
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+!.env.example
+
+# ==========================================
+# PYTHON - AI SERVICE
+# ==========================================
+
+# Virtual environment
+src/ai-service/venv/
+src/ai-service/__pycache__/
+src/ai-service/app/__pycache__/
+src/ai-service/app/routes/__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# AI Model files (file nhị phân lớn)
+src/ai-service/models/anti_spoofing/*.pth
+src/ai-service/models/anti_spoofing_repo/resources/detection_model/*.caffemodel
+src/ai-service/models/insightface/models/buffalo_l/*.onnx
+src/ai-service/models/insightface/models/buffalo_l.zip
+
+# ==========================================
+# NODE.JS - BACKEND & FRONTEND
+# ==========================================
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+package-lock.json
+
+# ==========================================
+# NEXT.JS - FRONTEND
+# ==========================================
+src/Frontend/.next/
+src/Frontend/out/
+src/Frontend/build/
+src/Frontend/.vercel/
+src/Frontend/tsconfig.tsbuildinfo
+src/Frontend/next-env.d.ts
+
+# ==========================================
+# IDE & EDITOR
+# ==========================================
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.claude/
+
+# ==========================================
+# HỆ ĐIỀU HÀNH
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==========================================
+# LOG & TEMP FILES
+# ==========================================
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.cache
