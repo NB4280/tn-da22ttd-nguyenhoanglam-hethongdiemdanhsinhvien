@@ -34,10 +34,12 @@ async function queryStudentStats(lecturerId, filters) {
        s.student_id,
        s.full_name,
        s.class_name,
-       COUNT(DISTINCT ats.session_id) AS total_sessions,
-       COUNT(*) FILTER (WHERE ar.status = 'present') AS present,
-       COUNT(*) FILTER (WHERE ar.status = 'late')    AS late,
-       COUNT(*) FILTER (WHERE ar.record_id IS NULL AND ats.is_active = false) AS absent
+       -- Chỉ tính buổi GV ĐÃ MỞ và ĐÃ ĐÓNG (was_opened & không còn active).
+       -- Buổi chưa mở / đang mở → không tính present/late/absent/total.
+       COUNT(DISTINCT ats.session_id) FILTER (WHERE ats.was_opened AND ats.is_active = false) AS total_sessions,
+       COUNT(*) FILTER (WHERE ats.was_opened AND ats.is_active = false AND ar.status = 'present') AS present,
+       COUNT(*) FILTER (WHERE ats.was_opened AND ats.is_active = false AND ar.status = 'late')    AS late,
+       COUNT(*) FILTER (WHERE ats.was_opened AND ats.is_active = false AND ar.record_id IS NULL) AS absent
      FROM attendance_sessions ats
      JOIN classes c           ON ats.class_code = c.class_code
      JOIN class_enrollments ce ON ce.class_code = ats.class_code
@@ -151,6 +153,71 @@ async function exportAttendanceCsv(req, res, next) {
   }
 }
 
+// GET /api/lecturer/reports/attendance-detail?class_code=&student_id=
+// Chi tiết điểm danh của 1 SV trong 1 lớp: từng buổi đã diễn ra + trạng thái.
+// Cho phép xem MỌI SV (không chỉ SV bị cấm thi) → GV biết SV nghỉ buổi nào.
+async function getAttendanceDetail(req, res, next) {
+  try {
+    const lecturerId = req.user.id;
+    const { class_code, student_id } = req.query;
+
+    if (!class_code || !student_id) {
+      return res.status(400).json({ message: 'Thiếu class_code hoặc student_id' });
+    }
+
+    // Guard: lớp phải thuộc GV + SV phải ghi danh lớp này
+    const own = await query(
+      `SELECT s.student_id, s.full_name
+       FROM classes c
+       JOIN class_enrollments ce ON ce.class_code = c.class_code
+       JOIN students s          ON s.student_id = ce.student_id
+       WHERE c.class_code = $1 AND c.lecturer_id = $2 AND s.student_id = $3`,
+      [class_code, lecturerId, student_id]
+    );
+    if (own.rows.length === 0) {
+      return res.status(404).json({ message: 'Không tìm thấy sinh viên trong lớp của bạn' });
+    }
+
+    // Các buổi ĐÃ DIỄN RA của lớp + trạng thái điểm danh của SV (NULL → vắng)
+    const result = await query(
+      `SELECT
+         ats.session_id,
+         ats.session_date,
+         ats.start_time,
+         ats.periods,
+         COALESCE(ar.status, 'absent') AS status,
+         ar.check_in_time,
+         ar.note
+       FROM attendance_sessions ats
+       LEFT JOIN attendance_records ar
+         ON ar.session_id = ats.session_id AND ar.student_id = $2
+       -- Chỉ các buổi GV ĐÃ MỞ và ĐÃ ĐÓNG (buổi chưa mở không tính vắng).
+       WHERE ats.class_code = $1 AND ats.was_opened = true AND ats.is_active = false
+       ORDER BY ats.session_date DESC, ats.start_time DESC`,
+      [class_code, student_id]
+    );
+
+    const summary = result.rows.reduce(
+      (acc, r) => {
+        acc[r.status] = (acc[r.status] || 0) + 1;
+        if (r.status === 'absent') acc.absent_periods += Number(r.periods);
+        return acc;
+      },
+      { present: 0, late: 0, absent: 0, absent_periods: 0 }
+    );
+
+    res.json({
+      student: own.rows[0],
+      class_code,
+      total_sessions: result.rows.length,
+      summary,
+      sessions: result.rows,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // ─── Danh sách cấm thi tự động (theo % vắng) ─────────────────────────────────
 
 // Ngưỡng % (0-100), mặc định theo cấu hình (20%).
@@ -167,7 +234,8 @@ function parseThreshold(q) {
 //   CẤM THI khi tiết vắng > tiết được phép nghỉ
 // Chỉ tính buổi đã diễn ra (session_date <= hôm nay). lecturerId != null = lớp của GV.
 async function queryExamBan({ lecturerId = null, class_code, threshold }) {
-  const conditions = ['ats.session_date <= CURRENT_DATE'];
+  // Chỉ tính buổi GV ĐÃ MỞ và ĐÃ ĐÓNG (buổi chưa mở → không tính vắng).
+  const conditions = ['ats.was_opened = true', 'ats.is_active = false'];
   const params = [];
   if (lecturerId) { params.push(lecturerId); conditions.push(`c.lecturer_id = $${params.length}`); }
   if (class_code) { params.push(class_code); conditions.push(`ats.class_code = $${params.length}`); }
@@ -268,9 +336,10 @@ async function getExamBanAdmin(req, res, next) {
 async function exportExamBanCsv(req, res, next) {
   try {
     const threshold = parseThreshold(req.query.threshold);
-    const isAdmin = req.user.role === 'admin';
+    // admin & manager: toàn trường (null); lecturer: chỉ lớp của mình.
+    const isAdminLevel = req.user.role === 'admin' || req.user.role === 'manager';
     const rows = await queryExamBan({
-      lecturerId: isAdmin ? null : req.user.id,
+      lecturerId: isAdminLevel ? null : req.user.id,
       class_code: req.query.class_code,
       threshold,
     });
@@ -285,6 +354,7 @@ async function exportExamBanCsv(req, res, next) {
 module.exports = {
   getAttendanceReport,
   exportAttendanceCsv,
+  getAttendanceDetail,
   getExamBan,
   getExamBanAdmin,
   exportExamBanCsv,

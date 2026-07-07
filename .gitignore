@@ -85,3 +85,7 @@ tmp/
 temp/
 *.tmp
 *.cache
+
+# File tạm/khóa của Microsoft Office (Word/Excel/PowerPoint)
+~$*
+*.~lock.*

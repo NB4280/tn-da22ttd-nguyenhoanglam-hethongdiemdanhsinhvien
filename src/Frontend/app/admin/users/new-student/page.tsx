@@ -7,7 +7,8 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import BulkAccountImport from "@/components/admin/BulkAccountImport";
 import api from "@/lib/axios";
-import { ArrowLeft, UserPlus } from "lucide-react";
+import { fileToResizedDataUrl } from "@/lib/image";
+import { ArrowLeft, UserPlus, ImagePlus, X } from "lucide-react";
 
 interface Cohort { class_name: string; advisor_id: string | null; advisor_name: string | null; }
 const empty = { id: "", username: "", password: "", full_name: "", class_name: "" };
@@ -18,6 +19,7 @@ const selectCls =
 export default function NewStudentPage() {
   const { toast } = useToast();
   const [form, setForm] = useState(empty);
+  const [avatar, setAvatar] = useState<string>("");   // data URI ảnh hồ sơ (tùy chọn)
   const [submitting, setSubmitting] = useState(false);
   const [cohorts, setCohorts] = useState<Cohort[]>([]);
 
@@ -32,13 +34,25 @@ export default function NewStudentPage() {
 
   const selectedCohort = cohorts.find((c) => c.class_name === form.class_name);
 
+  const pickAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";           // cho phép chọn lại cùng 1 file
+    if (!file) return;
+    try {
+      setAvatar(await fileToResizedDataUrl(file));
+    } catch (err: any) {
+      toast(err.message || "Không xử lý được ảnh", "error");
+    }
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     try {
-      await api.post("/api/admin/students", form);
+      await api.post("/api/admin/students", { ...form, avatar_url: avatar || undefined });
       toast(`Đã tạo sinh viên ${form.full_name}`, "success");
       setForm(empty);
+      setAvatar("");
     } catch (e: any) {
       toast(e.response?.data?.message || "Tạo sinh viên thất bại", "error");
     } finally {
@@ -99,6 +113,36 @@ export default function NewStudentPage() {
                 disabled
                 readOnly
               />
+            </div>
+            <div className="space-y-1 sm:col-span-2">
+              <label className="text-sm font-medium">Ảnh hồ sơ <span className="text-slate-400">(tùy chọn)</span></label>
+              <p className="text-xs text-slate-500">Dùng để giảng viên đối chiếu khi duyệt khuôn mặt. Ảnh sẽ được thu nhỏ tự động.</p>
+              <div className="flex items-center gap-3 pt-1">
+                {avatar ? (
+                  <div className="relative">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={avatar} alt="Ảnh hồ sơ" className="h-24 w-24 rounded-lg border border-slate-200 object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => setAvatar("")}
+                      className="absolute -right-2 -top-2 rounded-full bg-red-600 p-1 text-white shadow hover:bg-red-700"
+                      title="Xóa ảnh"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex h-24 w-24 items-center justify-center rounded-lg border border-dashed border-slate-300 text-slate-300">
+                    <ImagePlus className="h-8 w-8" />
+                  </div>
+                )}
+                <label className="cursor-pointer">
+                  <span className="inline-flex h-8 items-center rounded-md bg-slate-100 px-3 text-xs font-medium text-slate-800 hover:bg-slate-200">
+                    {avatar ? "Đổi ảnh" : "Chọn ảnh"}
+                  </span>
+                  <input type="file" accept="image/*" className="hidden" onChange={pickAvatar} />
+                </label>
+              </div>
             </div>
             <div className="sm:col-span-2 flex justify-end">
               <Button type="submit" loading={submitting}>

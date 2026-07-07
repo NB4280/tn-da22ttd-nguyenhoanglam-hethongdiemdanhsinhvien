@@ -4,6 +4,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
+import BulkAccountImport from "@/components/admin/BulkAccountImport";
 import api from "@/lib/axios";
 import { Plus, BookOpen, Pencil, Trash2 } from "lucide-react";
 
@@ -144,6 +145,21 @@ export default function CoursesPage() {
           </table>
         </CardContent>
       </Card>
+
+      {/* Nhập hàng loạt từ Excel */}
+      <BulkAccountImport
+        endpoint="/api/admin/courses/bulk"
+        payloadKey="courses"
+        templateName="mau-mon-hoc.xlsx"
+        noun="môn học"
+        fields={[
+          { key: "course_code", label: "Mã môn" },
+          { key: "course_name", label: "Tên môn học" },
+          { key: "credits", label: "Số tín chỉ" },
+        ]}
+        sampleRow={{ course_code: "IT101", course_name: "Nhập môn lập trình", credits: 3 }}
+        onDone={fetchCourses}
+      />
     </div>
   );
 }

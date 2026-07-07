@@ -1,51 +1,93 @@
 // Module Admin Session: admin lên lịch buổi điểm danh (thời khóa biểu).
 // GV KHÔNG tạo buổi; chỉ tới giờ vào mở/đóng phiên (xem attendanceSessionController).
 const { query, withTransaction } = require('../config/db');
+const { SHIFTS, SHIFT_PERIODS_PER_PHASE } = require('../utils/constants');
+const { logFromReq } = require('../services/activityLog');
 
-// Validate & chuẩn hóa 1 dòng buổi học. Trả { ok, value } hoặc { ok:false, reason }.
-function parseSessionRow({ class_code, session_date, start_time, late_threshold, periods }) {
+// Chuẩn hóa giá trị "buổi" người dùng nhập → khóa shift ('morning'|'afternoon').
+// Chấp nhận cả tiếng Việt (Sáng/Chiều) để import Excel dễ.
+function normalizeShift(shift) {
+  const v = String(shift ?? '').trim().toLowerCase();
+  if (['morning', 'sang', 'sáng', 's'].includes(v)) return 'morning';
+  if (['afternoon', 'chieu', 'chiều', 'c'].includes(v)) return 'afternoon';
+  return null;
+}
+
+// Từ 1 dòng nhập (theo BUỔI hoặc theo giờ thủ công) → danh sách dòng buổi để INSERT.
+// - Có `shift` → tạo 2 phiên (đầu + cuối) giờ định sẵn, mỗi phiên SHIFT_PERIODS_PER_PHASE tiết.
+// - Không có `shift` (nhập thủ công cũ) → 1 dòng theo start_time/periods.
+// Trả { ok, rows } hoặc { ok:false, reason }.
+function buildSessionRows({ class_code, session_date, shift, start_time, late_threshold, periods }) {
   class_code = String(class_code ?? '').trim();
   session_date = String(session_date ?? '').trim();
-  start_time = String(start_time ?? '').trim();
 
-  if (!class_code || !session_date || !start_time) {
-    return { ok: false, reason: 'Thiếu class_code, session_date hoặc start_time' };
+  if (!class_code || !session_date) {
+    return { ok: false, reason: 'Thiếu class_code hoặc session_date' };
   }
-  // Ngày/giờ hợp lệ (Postgres sẽ parse; ta kiểm tra nhanh để báo lỗi rõ)
   if (Number.isNaN(Date.parse(session_date))) {
     return { ok: false, reason: 'session_date không hợp lệ (định dạng YYYY-MM-DD)' };
   }
+  let lt = Number(late_threshold);
+  if (!Number.isFinite(lt) || lt < 0) lt = 15;
+  lt = Math.round(lt);
+
+  // ── Theo buổi Sáng/Chiều: tự tạo 2 phiên ──
+  if (shift != null && String(shift).trim() !== '') {
+    const key = normalizeShift(shift);
+    if (!key) return { ok: false, reason: 'Buổi không hợp lệ (chọn Sáng hoặc Chiều)' };
+    const s = SHIFTS[key];
+    const rows = [
+      { class_code, session_date, start_time: `${session_date}T${s.start}`, late_threshold: lt, periods: SHIFT_PERIODS_PER_PHASE, label: `${s.label} · Đầu buổi` },
+      { class_code, session_date, start_time: `${session_date}T${s.end}`,   late_threshold: lt, periods: SHIFT_PERIODS_PER_PHASE, label: `${s.label} · Cuối buổi` },
+    ];
+    return { ok: true, rows };
+  }
+
+  // ── Thủ công (giữ tương thích): 1 dòng theo start_time/periods ──
+  start_time = String(start_time ?? '').trim();
+  if (!start_time) return { ok: false, reason: 'Cần chọn buổi (Sáng/Chiều) hoặc nhập giờ bắt đầu' };
   if (Number.isNaN(Date.parse(start_time))) {
     return { ok: false, reason: 'start_time không hợp lệ (vd 2025-09-01T08:00)' };
   }
-  let lt = Number(late_threshold);
-  if (!Number.isFinite(lt) || lt < 0) lt = 15;
   let pr = Number(periods);
-  if (!Number.isFinite(pr) || pr < 1) pr = 3; // số tiết của buổi, mặc định 3
-
-  return { ok: true, value: { class_code, session_date, start_time, late_threshold: Math.round(lt), periods: Math.round(pr) } };
+  if (!Number.isFinite(pr) || pr < 1) pr = 3;
+  return { ok: true, rows: [{ class_code, session_date, start_time, late_threshold: lt, periods: Math.round(pr), label: null }] };
 }
 
 // POST /api/admin/sessions
-// Body: { class_code, session_date, start_time, late_threshold=15 }
+// Body: { class_code, session_date, shift }  (shift = 'morning' | 'afternoon')
+//   → tự tạo 2 phiên (đầu + cuối). Vẫn nhận start_time/periods thủ công nếu không có shift.
 async function createSession(req, res, next) {
   try {
-    const parsed = parseSessionRow(req.body || {});
-    if (!parsed.ok) return res.status(400).json({ message: parsed.reason });
-    const { class_code, session_date, start_time, late_threshold, periods } = parsed.value;
+    const built = buildSessionRows(req.body || {});
+    if (!built.ok) return res.status(400).json({ message: built.reason });
 
-    const cls = await query('SELECT class_code FROM classes WHERE class_code = $1', [class_code]);
+    const cls = await query('SELECT class_code FROM classes WHERE class_code = $1', [built.rows[0].class_code]);
     if (cls.rows.length === 0) {
       return res.status(400).json({ message: 'Lớp học phần (class_code) không tồn tại' });
     }
 
-    const result = await query(
-      `INSERT INTO attendance_sessions (class_code, session_date, start_time, late_threshold, periods, is_active)
-       VALUES ($1, $2, $3, $4, $5, false)
-       RETURNING *`,
-      [class_code, session_date, start_time, late_threshold, periods]
-    );
-    res.status(201).json({ message: 'Tạo buổi học thành công', session: result.rows[0] });
+    const sessions = await withTransaction(async (client) => {
+      const out = [];
+      for (const r of built.rows) {
+        const res1 = await client.query(
+          `INSERT INTO attendance_sessions (class_code, session_date, start_time, late_threshold, periods, label, is_active)
+           VALUES ($1, $2, $3, $4, $5, $6, false)
+           RETURNING *`,
+          [r.class_code, r.session_date, r.start_time, r.late_threshold, r.periods, r.label]
+        );
+        out.push(res1.rows[0]);
+      }
+      return out;
+    });
+
+    logFromReq(req, { action: 'create_session', entityType: 'session', entityId: sessions[0]?.class_code, detail: `Tạo buổi học ${sessions[0]?.class_code} (${sessions.length} phiên)` });
+    res.status(201).json({
+      message: sessions.length > 1
+        ? `Đã tạo buổi học (${sessions.length} phiên: đầu buổi + cuối buổi)`
+        : 'Tạo buổi học thành công',
+      sessions,
+    });
   } catch (err) {
     next(err);
   }
@@ -71,26 +113,28 @@ async function bulkSessions(req, res, next) {
     await withTransaction(async (client) => {
       for (let i = 0; i < sessions.length; i++) {
         const rowNum = i + 1;
-        const parsed = parseSessionRow(sessions[i] || {});
-        if (!parsed.ok) {
-          errors.push({ row: rowNum, id: sessions[i]?.class_code || null, reason: parsed.reason });
+        const built = buildSessionRows(sessions[i] || {});
+        if (!built.ok) {
+          errors.push({ row: rowNum, id: sessions[i]?.class_code || null, reason: built.reason });
           continue;
         }
-        const { class_code, session_date, start_time, late_threshold, periods } = parsed.value;
-        if (!classSet.has(class_code)) {
-          errors.push({ row: rowNum, id: class_code, reason: 'Lớp học phần không tồn tại' });
+        if (!classSet.has(built.rows[0].class_code)) {
+          errors.push({ row: rowNum, id: built.rows[0].class_code, reason: 'Lớp học phần không tồn tại' });
           continue;
         }
         try {
-          const r = await client.query(
-            `INSERT INTO attendance_sessions (class_code, session_date, start_time, late_threshold, periods, is_active)
-             VALUES ($1, $2, $3, $4, $5, false)
-             RETURNING session_id`,
-            [class_code, session_date, start_time, late_threshold, periods]
-          );
-          created.push({ id: String(r.rows[0].session_id), username: class_code });
+          // 1 dòng nhập có thể ra 2 phiên (Sáng/Chiều) → chèn tất cả.
+          for (const r of built.rows) {
+            const res1 = await client.query(
+              `INSERT INTO attendance_sessions (class_code, session_date, start_time, late_threshold, periods, label, is_active)
+               VALUES ($1, $2, $3, $4, $5, $6, false)
+               RETURNING session_id`,
+              [r.class_code, r.session_date, r.start_time, r.late_threshold, r.periods, r.label]
+            );
+            created.push({ id: String(res1.rows[0].session_id), username: r.label ? `${r.class_code} · ${r.label}` : r.class_code });
+          }
         } catch (err) {
-          errors.push({ row: rowNum, id: class_code, reason: err.message });
+          errors.push({ row: rowNum, id: built.rows[0].class_code, reason: err.message });
         }
       }
     });
@@ -117,7 +161,7 @@ async function listSessions(req, res, next) {
 
     const result = await query(
       `SELECT
-         s.session_id, s.class_code, s.session_date, s.start_time, s.late_threshold, s.periods, s.is_active,
+         s.session_id, s.class_code, s.session_date, s.start_time, s.late_threshold, s.periods, s.label, s.is_active,
          co.course_name, cl.room, cl.semester,
          l.full_name AS lecturer_name,
          COUNT(ar.record_id)::int AS checked_in_count
@@ -156,6 +200,7 @@ async function deleteSession(req, res, next) {
     }
 
     await query('DELETE FROM attendance_sessions WHERE session_id = $1', [id]);
+    logFromReq(req, { action: 'delete_session', entityType: 'session', entityId: id, detail: `Xóa buổi học #${id}` });
     res.json({ message: 'Đã xóa buổi học', session_id: Number(id) });
   } catch (err) {
     next(err);

@@ -21,6 +21,7 @@ export default function StudentDashboard() {
   const { user } = useAuthStore();
   const { toast } = useToast();
   const [regStatus, setRegStatus] = useState<string | null>(null);
+  const [rejectionReason, setRejectionReason] = useState<string | null>(null);
   const [hasActiveSession, setHasActiveSession] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -32,6 +33,7 @@ export default function StudentDashboard() {
           api.get("/api/registration/active"),
         ]);
         setRegStatus(statusRes.data.registration_status);
+        setRejectionReason(statusRes.data.rejection_reason || null);
         setHasActiveSession(activeRes.data.has_active_session);
       } catch {
         toast("Không tải được trạng thái đăng ký", "error");
@@ -76,6 +78,14 @@ export default function StudentDashboard() {
           )}
         </CardContent>
       </Card>
+
+      {/* Lý do bị từ chối — nhắc SV sửa trước khi quét lại */}
+      {regStatus === "rejected" && rejectionReason && (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4">
+          <p className="text-sm font-medium text-red-800">Giảng viên yêu cầu đăng ký lại</p>
+          <p className="mt-1 text-sm text-red-700">Lý do: {rejectionReason}</p>
+        </div>
+      )}
 
       {/* Thông báo nếu có đợt đăng ký mở */}
       {hasActiveSession && regStatus === "not_registered" && (

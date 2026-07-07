@@ -7,11 +7,12 @@ import { cn } from "@/lib/utils";
 import ChangePasswordModal from "./ChangePasswordModal";
 import {
   Users, BookOpen, ClipboardList, Camera, CheckSquare,
-  LayoutDashboard, LogOut, UserCheck, BarChart3, ScanFace, KeyRound, GraduationCap, CalendarClock, Ban,
+  LayoutDashboard, LogOut, UserCheck, BarChart3, ScanFace, KeyRound, GraduationCap, CalendarClock, Ban, IdCard, ScrollText,
 } from "lucide-react";
 
 const adminNav = [
   { href: "/admin", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/admin/profile", label: "Thông tin cá nhân", icon: IdCard },
   { href: "/admin/users", label: "Tài khoản", icon: Users },
   { href: "/admin/cohorts", label: "Lớp sinh hoạt", icon: GraduationCap },
   { href: "/admin/courses", label: "Môn học", icon: BookOpen },
@@ -20,10 +21,14 @@ const adminNav = [
   { href: "/admin/sessions", label: "Lịch buổi học", icon: CalendarClock },
   { href: "/admin/exam-ban", label: "Cấm thi", icon: Ban },
   { href: "/admin/registration-sessions", label: "Đợt đăng ký", icon: Camera },
+  { href: "/admin/activity", label: "Nhật ký hoạt động", icon: ScrollText, superAdminOnly: true },
 ];
 
 const lecturerNav = [
   { href: "/lecturer", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/lecturer/profile", label: "Thông tin cá nhân", icon: IdCard },
+  { href: "/lecturer/classes", label: "Quản lý lớp", icon: ClipboardList },
+  { href: "/lecturer/cohorts", label: "Lớp sinh hoạt", icon: GraduationCap },
   { href: "/lecturer/students", label: "Sinh viên", icon: Users },
   { href: "/lecturer/sessions", label: "Buổi điểm danh", icon: CheckSquare },
   { href: "/lecturer/reports", label: "Báo cáo", icon: BarChart3 },
@@ -32,6 +37,8 @@ const lecturerNav = [
 
 const studentNav = [
   { href: "/student", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/student/profile", label: "Thông tin cá nhân", icon: IdCard },
+  { href: "/student/schedule", label: "Thời khóa biểu", icon: CalendarClock },
   { href: "/student/registration", label: "Đăng ký khuôn mặt", icon: Camera },
   { href: "/student/attendance", label: "Lịch sử điểm danh", icon: ClipboardList },
 ];
@@ -41,13 +48,15 @@ export default function Sidebar() {
   const { user, logout } = useAuthStore();
   const [showChangePw, setShowChangePw] = useState(false);
 
-  const navItems =
-    user?.role === "admin" ? adminNav :
+  const navItems = (
+    user?.role === "admin" || user?.role === "manager" ? adminNav :
     user?.role === "lecturer" ? lecturerNav :
-    studentNav;
+    studentNav
+  ).filter((item: any) => !item.superAdminOnly || user?.role === "admin");
 
   const roleLabel =
-    user?.role === "admin" ? "Quản trị viên" :
+    user?.role === "admin" ? "Quản trị hệ thống" :
+    user?.role === "manager" ? "Quản trị viên" :
     user?.role === "lecturer" ? "Giảng viên" : "Sinh viên";
 
   const initials = (user?.username || "?").slice(0, 2).toUpperCase();

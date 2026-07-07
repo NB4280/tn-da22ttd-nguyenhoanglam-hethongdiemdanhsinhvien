@@ -6,7 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/components/ui/toast";
 import api from "@/lib/axios";
-import { Download, Ban, ShieldCheck } from "lucide-react";
+import { exportToExcel } from "@/lib/excel";
+import { Download, FileSpreadsheet, Ban, ShieldCheck, ListChecks, X } from "lucide-react";
 
 interface BanRow {
   class_code: string; course_name: string; credits: number; lecturer_name: string;
@@ -26,9 +27,11 @@ interface Props {
   reportEndpoint: string;
   /** true → hiện cột Giảng viên (cho admin) */
   showLecturer?: boolean;
+  /** Endpoint chi tiết buổi vắng theo SV (vd /api/lecturer/reports/attendance-detail). Có → hiện nút "Chi tiết". */
+  detailEndpoint?: string;
 }
 
-export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLecturer = false }: Props) {
+export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLecturer = false, detailEndpoint }: Props) {
   const { toast } = useToast();
   const [classes, setClasses] = useState<ClassRow[]>([]);
   const [rows, setRows] = useState<BanRow[]>([]);
@@ -37,6 +40,7 @@ export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLec
   const [onlyBanned, setOnlyBanned] = useState(false);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [detailRow, setDetailRow] = useState<BanRow | null>(null);   // SV đang xem chi tiết buổi vắng
 
   useEffect(() => {
     api.get(classesEndpoint)
@@ -75,7 +79,24 @@ export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLec
 
   const bannedCount = rows.filter((r) => r.banned).length;
   const shown = onlyBanned ? rows.filter((r) => r.banned) : rows;
-  const colCount = showLecturer ? 9 : 8;
+  const colCount = (showLecturer ? 9 : 8) + (detailEndpoint ? 1 : 0);
+
+  const exportExcel = () => {
+    if (shown.length === 0) { toast("Không có dữ liệu để xuất", "warning"); return; }
+    const data = shown.map((r) => ({
+      "Mã SV": r.student_id,
+      "Họ tên": r.full_name,
+      "Lớp": r.class_code,
+      ...(showLecturer ? { "Giảng viên": r.lecturer_name } : {}),
+      "Tổng tiết": r.total_periods,
+      "Tín chỉ": r.credits,
+      "Tiết vắng": r.absent_periods,
+      "Được nghỉ": r.allowed_periods,
+      "% vắng": r.absent_rate,
+      "Trạng thái": r.banned ? "Cấm thi" : "Đủ điều kiện",
+    }));
+    exportToExcel(`danh-sach-cam-thi${classCode ? "-" + classCode : ""}`, "Cấm thi", data);
+  };
 
   return (
     <div className="space-y-4">
@@ -99,7 +120,10 @@ export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLec
             <input type="checkbox" checked={onlyBanned} onChange={(e) => setOnlyBanned(e.target.checked)} />
             Chỉ hiện bị cấm
           </label>
-          <Button variant="outline" onClick={exportCsv} loading={exporting} disabled={rows.length === 0} className="ml-auto">
+          <Button onClick={exportExcel} disabled={rows.length === 0} className="ml-auto">
+            <FileSpreadsheet className="mr-1.5 h-4 w-4" /> Xuất Excel
+          </Button>
+          <Button variant="outline" onClick={exportCsv} loading={exporting} disabled={rows.length === 0}>
             <Download className="mr-1.5 h-4 w-4" /> Xuất CSV
           </Button>
         </CardContent>
@@ -119,7 +143,7 @@ export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLec
           <table className="w-full text-sm">
             <thead className="border-b bg-slate-50">
               <tr>
-                {["Mã SV", "Họ tên", "Lớp", ...(showLecturer ? ["Giảng viên"] : []), "Tổng tiết", "Tiết vắng", "Được nghỉ", "% vắng", "Trạng thái"].map((h, i) => (
+                {["Mã SV", "Họ tên", "Lớp", ...(showLecturer ? ["Giảng viên"] : []), "Tổng tiết", "Tiết vắng", "Được nghỉ", "% vắng", "Trạng thái", ...(detailEndpoint ? ["Chi tiết"] : [])].map((h, i) => (
                   <th key={i} className="px-4 py-3 text-left font-medium text-slate-600">{h}</th>
                 ))}
               </tr>
@@ -145,12 +169,120 @@ export default function ExamBanReport({ classesEndpoint, reportEndpoint, showLec
                   <td className="px-4 py-3">
                     <Badge variant={r.banned ? "destructive" : "success"}>{r.banned ? "Cấm thi" : "Đủ điều kiện"}</Badge>
                   </td>
+                  {detailEndpoint && (
+                    <td className="px-4 py-3">
+                      <Button size="sm" variant="outline" onClick={() => setDetailRow(r)}>
+                        <ListChecks className="mr-1 h-3 w-3" /> Chi tiết
+                      </Button>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
           </table>
         </CardContent>
       </Card>
+
+      {detailEndpoint && detailRow && (
+        <AttendanceDetailModal
+          endpoint={detailEndpoint}
+          row={detailRow}
+          onClose={() => setDetailRow(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+interface DetailSession {
+  session_id: number; session_date: string; start_time: string; periods: number;
+  status: string; check_in_time: string | null; note: string | null;
+}
+interface DetailData {
+  student: { student_id: string; full_name: string };
+  class_code: string;
+  total_sessions: number;
+  summary: { present: number; late: number; absent: number; absent_periods: number };
+  sessions: DetailSession[];
+}
+
+const statusBadge: Record<string, { label: string; variant: any }> = {
+  present: { label: "Có mặt", variant: "success" },
+  late:    { label: "Muộn",   variant: "warning" },
+  absent:  { label: "Vắng",   variant: "destructive" },
+};
+
+// Modal: chi tiết từng buổi (đã diễn ra) của 1 SV trong 1 lớp — buổi vắng tô đỏ.
+function AttendanceDetailModal({ endpoint, row, onClose }: { endpoint: string; row: BanRow; onClose: () => void }) {
+  const { toast } = useToast();
+  const [data, setData] = useState<DetailData | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    api.get(endpoint, { params: { class_code: row.class_code, student_id: row.student_id } })
+      .then((r) => setData(r.data))
+      .catch((e) => toast(e.response?.data?.message || "Không tải được chi tiết", "error"))
+      .finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-4 flex items-start justify-between">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">Chi tiết điểm danh</h2>
+            <p className="text-sm text-slate-500">{row.full_name} · <span className="font-mono text-xs">{row.student_id}</span> · Lớp {row.class_code}</p>
+          </div>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-700"><X className="h-5 w-5" /></button>
+        </div>
+
+        {loading ? (
+          <div className="py-16 text-center text-slate-400">Đang tải...</div>
+        ) : !data ? (
+          <div className="py-16 text-center text-slate-400">Không có dữ liệu</div>
+        ) : (
+          <>
+            {/* Tóm tắt */}
+            <div className="mb-4 flex flex-wrap gap-2 text-sm">
+              <span className="rounded-lg bg-emerald-50 px-3 py-1.5 font-medium text-emerald-700">Có mặt: {data.summary.present}</span>
+              <span className="rounded-lg bg-amber-50 px-3 py-1.5 font-medium text-amber-700">Muộn: {data.summary.late}</span>
+              <span className="rounded-lg bg-red-50 px-3 py-1.5 font-medium text-red-700">
+                Vắng: {data.summary.absent} buổi ({data.summary.absent_periods} tiết)
+              </span>
+              <span className="rounded-lg bg-slate-100 px-3 py-1.5 font-medium text-slate-600">Tổng: {data.total_sessions} buổi</span>
+            </div>
+
+            {data.sessions.length === 0 ? (
+              <div className="py-10 text-center text-slate-400">Chưa có buổi học nào diễn ra</div>
+            ) : (
+              <table className="w-full text-sm">
+                <thead className="border-b bg-slate-50">
+                  <tr>
+                    {["Ngày", "Giờ", "Số tiết", "Trạng thái", "Ghi chú"].map((h) => (
+                      <th key={h} className="px-3 py-2 text-left font-medium text-slate-600">{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {data.sessions.map((s) => {
+                    const badge = statusBadge[s.status] || { label: s.status, variant: "secondary" };
+                    return (
+                      <tr key={s.session_id} className={s.status === "absent" ? "bg-red-50/60" : ""}>
+                        <td className="px-3 py-2 text-slate-700">{new Date(s.session_date).toLocaleDateString("vi-VN")}</td>
+                        <td className="px-3 py-2 text-slate-500">{s.start_time?.slice(0, 5)}</td>
+                        <td className="px-3 py-2 text-slate-600">{s.periods}</td>
+                        <td className="px-3 py-2"><Badge variant={badge.variant}>{badge.label}</Badge></td>
+                        <td className="px-3 py-2 text-slate-500">{s.note || "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

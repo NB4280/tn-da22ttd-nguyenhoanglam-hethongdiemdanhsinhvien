@@ -108,6 +108,41 @@ def get_embedding(img_bgr: np.ndarray) -> dict:
     }
 
 
+def get_all_faces(img_bgr: np.ndarray) -> list[dict]:
+    """
+    Detect TẤT CẢ khuôn mặt trong ảnh và trích embedding cho từng mặt.
+    Dùng cho điểm danh đa mặt (/recognize): 1 khung hình → nhiều SV.
+
+    Args:
+        img_bgr: numpy array BGR (từ OpenCV / decode_image)
+
+    Returns:
+        list[{
+            "bbox": [x1, y1, x2, y2],   # toạ độ theo ảnh gốc
+            "embedding": list[float],   # 512-D đã normalize
+            "confidence": float,        # độ tin cậy detection
+        }]
+        Rỗng nếu không phát hiện mặt nào.
+    """
+    global _app
+
+    if not _initialized:
+        _initialize()
+
+    faces = _app.get(img_bgr)
+    if not faces:
+        return []
+
+    results = []
+    for f in faces:
+        results.append({
+            "bbox": [int(x) for x in f.bbox.tolist()],
+            "embedding": f.normed_embedding.tolist(),
+            "confidence": round(float(f.det_score), 4),
+        })
+    return results
+
+
 # Khởi động: load model ngay khi module được import (tránh cold start ở request đầu tiên)
 try:
     _initialize()

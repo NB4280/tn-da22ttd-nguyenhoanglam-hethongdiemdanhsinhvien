@@ -3,6 +3,18 @@
 const bcrypt = require('bcryptjs');
 const { query, withTransaction } = require('../config/db');
 const { ROLES, USER_STATUS, REGISTRATION_STATUS } = require('../utils/constants');
+const { logFromReq } = require('../services/activityLog');
+
+// Giới hạn kích thước ảnh hồ sơ (base64 data URI) ~3MB để tránh phình DB / payload
+const MAX_AVATAR_LEN = 3 * 1024 * 1024;
+// Kiểm tra avatar_url hợp lệ (rỗng = bỏ qua). Trả message lỗi hoặc null nếu OK.
+function validateAvatar(avatar) {
+  if (avatar == null || avatar === '') return null;
+  if (typeof avatar !== 'string') return 'avatar_url không hợp lệ';
+  if (!avatar.startsWith('data:image/')) return 'Ảnh hồ sơ phải là data URI (data:image/...)';
+  if (avatar.length > MAX_AVATAR_LEN) return 'Ảnh hồ sơ quá lớn (tối đa ~3MB)';
+  return null;
+}
 
 // POST /api/admin/lecturers
 // Body: { id, username, password, full_name, email, department }
@@ -34,8 +46,8 @@ async function createLecturer(req, res, next) {
 
     const lecturer = await withTransaction(async (client) => {
       await client.query(
-        `INSERT INTO users (id, username, password_hash, role, status, created_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        `INSERT INTO users (id, username, password_hash, role, status, must_change_password, created_at)
+         VALUES ($1, $2, $3, $4, $5, true, NOW())`,
         [id, username, passwordHash, ROLES.LECTURER, USER_STATUS.ACTIVE]
       );
       const result = await client.query(
@@ -47,6 +59,7 @@ async function createLecturer(req, res, next) {
       return result.rows[0];
     });
 
+    logFromReq(req, { action: 'create_account', entityType: 'user', entityId: id, detail: `Tạo giảng viên ${full_name} (${id})` });
     res.status(201).json({ message: 'Tạo tài khoản giảng viên thành công', lecturer });
   } catch (err) {
     next(err);
@@ -59,7 +72,7 @@ async function createLecturer(req, res, next) {
 // Tạo users (role=student) + students. Sinh viên bắt đầu ở trạng thái chưa quét khuôn mặt.
 async function createStudent(req, res, next) {
   try {
-    const { id, username, password, full_name, class_name } = req.body;
+    const { id, username, password, full_name, class_name, avatar_url } = req.body;
     if (!id || !username || !password || !full_name || !class_name) {
       return res.status(400).json({
         message: 'Thiếu thông tin: id, username, password, full_name, class_name là bắt buộc',
@@ -67,6 +80,10 @@ async function createStudent(req, res, next) {
     }
     if (password.length < 6) {
       return res.status(400).json({ message: 'Mật khẩu phải có ít nhất 6 ký tự' });
+    }
+    const avatarErr = validateAvatar(avatar_url);
+    if (avatarErr) {
+      return res.status(400).json({ message: avatarErr });
     }
 
     const existed = await query('SELECT id FROM users WHERE id = $1 OR username = $2', [id, username]);
@@ -85,35 +102,80 @@ async function createStudent(req, res, next) {
 
     const student = await withTransaction(async (client) => {
       await client.query(
-        `INSERT INTO users (id, username, password_hash, role, status, created_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        `INSERT INTO users (id, username, password_hash, role, status, must_change_password, created_at)
+         VALUES ($1, $2, $3, $4, $5, true, NOW())`,
         [id, username, passwordHash, ROLES.STUDENT, USER_STATUS.ACTIVE]
       );
       const result = await client.query(
-        `INSERT INTO students (student_id, full_name, class_name, lecturer_id, registration_status, updated_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())
+        `INSERT INTO students (student_id, full_name, class_name, lecturer_id, avatar_url, registration_status, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())
          RETURNING student_id, full_name, class_name, lecturer_id, registration_status`,
-        [id, full_name, class_name, advisorId, REGISTRATION_STATUS.NOT_REGISTERED]
+        [id, full_name, class_name, advisorId, avatar_url || null, REGISTRATION_STATUS.NOT_REGISTERED]
       );
       return result.rows[0];
     });
 
+    logFromReq(req, { action: 'create_account', entityType: 'user', entityId: id, detail: `Tạo sinh viên ${full_name} (${id})` });
     res.status(201).json({ message: 'Tạo tài khoản sinh viên thành công', student });
   } catch (err) {
     next(err);
   }
 }
 
+// POST /api/admin/admin-accounts   (CHỈ Super Admin — đặt guard ở routes)
+// Body: { id, username, password, role }  với role ∈ {admin, manager}
+// Tài khoản cấp quản trị chỉ nằm ở bảng users (không có bảng hồ sơ riêng).
+async function createAdminAccount(req, res, next) {
+  try {
+    const { id, username, password, role } = req.body;
+    if (!id || !username || !password || !role) {
+      return res.status(400).json({ message: 'Thiếu thông tin: id, username, password, role là bắt buộc' });
+    }
+    if (![ROLES.ADMIN, ROLES.MANAGER].includes(role)) {
+      return res.status(400).json({ message: 'role chỉ được là admin (Quản trị hệ thống) hoặc manager (Quản trị viên)' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ message: 'Mật khẩu phải có ít nhất 6 ký tự' });
+    }
+
+    const existed = await query('SELECT id FROM users WHERE id = $1 OR username = $2', [id, username]);
+    if (existed.rows.length > 0) {
+      return res.status(409).json({ message: 'id hoặc username đã tồn tại' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const result = await query(
+      `INSERT INTO users (id, username, password_hash, role, status, must_change_password, created_at)
+       VALUES ($1, $2, $3, $4, $5, true, NOW())
+       RETURNING id, username, role, status, created_at`,
+      [id, username, passwordHash, role, USER_STATUS.ACTIVE]
+    );
+    const label = role === ROLES.ADMIN ? 'Quản trị hệ thống' : 'Quản trị viên';
+    logFromReq(req, { action: 'create_account', entityType: 'user', entityId: id, detail: `Tạo ${label} ${username} (${id})` });
+    res.status(201).json({ message: `Tạo tài khoản ${label} thành công`, user: result.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // GET /api/admin/users?role=student
+// Quản trị viên (manager) KHÔNG được xem tài khoản cấp quản trị (admin/manager).
 async function listUsers(req, res, next) {
   try {
     const { role } = req.query;
-    let sql = 'SELECT id, username, role, status, created_at FROM users';
+    const isSuperAdmin = req.user.role === ROLES.ADMIN;
+    const where = [];
     const params = [];
     if (role) {
       params.push(role);
-      sql += ' WHERE role = $1';
+      where.push(`role = $${params.length}`);
     }
+    if (!isSuperAdmin) {
+      // Chỉ Super Admin thấy được admin/manager; manager chỉ thấy GV/SV.
+      where.push(`role IN ('lecturer', 'student')`);
+    }
+    let sql = 'SELECT id, username, role, status, created_at FROM users';
+    if (where.length) sql += ' WHERE ' + where.join(' AND ');
     sql += ' ORDER BY created_at DESC';
     const result = await query(sql, params);
     res.json({ count: result.rows.length, users: result.rows });
@@ -133,13 +195,29 @@ async function updateUserStatus(req, res, next) {
         message: `status không hợp lệ. Chỉ chấp nhận: ${Object.values(USER_STATUS).join(', ')}`,
       });
     }
+    if (id === req.user.id) {
+      return res.status(400).json({ message: 'Không thể tự khóa/mở tài khoản của chính mình' });
+    }
+
+    const target = await query('SELECT role FROM users WHERE id = $1', [id]);
+    if (target.rows.length === 0) {
+      return res.status(404).json({ message: 'Không tìm thấy người dùng' });
+    }
+    // Quản trị viên không được khóa/mở tài khoản cấp quản trị (admin/manager).
+    const targetIsPrivileged = [ROLES.ADMIN, ROLES.MANAGER].includes(target.rows[0].role);
+    if (targetIsPrivileged && req.user.role !== ROLES.ADMIN) {
+      return res.status(403).json({ message: 'Bạn không có quyền thao tác tài khoản quản trị' });
+    }
+
     const result = await query(
       'UPDATE users SET status = $1 WHERE id = $2 RETURNING id, username, role, status',
       [status, id]
     );
-    if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'Không tìm thấy người dùng' });
-    }
+    logFromReq(req, {
+      action: status === USER_STATUS.LOCKED ? 'lock_account' : 'unlock_account',
+      entityType: 'user', entityId: id,
+      detail: `${status === USER_STATUS.LOCKED ? 'Khóa' : 'Mở khóa'} tài khoản ${result.rows[0].username} (${id})`,
+    });
     res.json({ message: 'Cập nhật trạng thái thành công', user: result.rows[0] });
   } catch (err) {
     next(err);
@@ -163,7 +241,60 @@ async function createCourse(req, res, next) {
        VALUES ($1, $2, $3) RETURNING *`,
       [course_code, course_name, credits]
     );
+    logFromReq(req, { action: 'create_course', entityType: 'course', entityId: course_code, detail: `Tạo môn học ${course_name} (${course_code})` });
     res.status(201).json({ message: 'Tạo môn học thành công', course: result.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /api/admin/courses/bulk
+// Body: { courses: [{ course_code, course_name, credits }, ...] }
+async function createBulkCourses(req, res, next) {
+  try {
+    const { courses } = req.body;
+    if (!Array.isArray(courses) || courses.length === 0) {
+      return res.status(400).json({ message: 'courses phải là mảng và không được rỗng' });
+    }
+
+    const existRows = await query('SELECT course_code FROM courses');
+    const existSet = new Set(existRows.rows.map((r) => r.course_code));
+    const seen = new Set();
+
+    const created = [];
+    const errors = [];
+
+    for (let i = 0; i < courses.length; i++) {
+      const row = courses[i] || {};
+      const course_code = String(row.course_code ?? '').trim();
+      const course_name = String(row.course_name ?? '').trim();
+      const credits = Number(row.credits);
+
+      try {
+        if (!course_code || !course_name || row.credits == null || row.credits === '') {
+          throw new Error('Thiếu trường bắt buộc (course_code, course_name, credits)');
+        }
+        if (!Number.isFinite(credits) || credits < 1) throw new Error('Số tín chỉ không hợp lệ');
+        if (existSet.has(course_code) || seen.has(course_code)) throw new Error('Mã môn học đã tồn tại');
+
+        await query(
+          `INSERT INTO courses (course_code, course_name, credits) VALUES ($1, $2, $3)`,
+          [course_code, course_name, Math.round(credits)]
+        );
+        seen.add(course_code);
+        created.push({ id: course_code, course_code });
+      } catch (e) {
+        errors.push({ row: i + 1, id: course_code || null, course_code: course_code || null, reason: e.message });
+      }
+    }
+
+    if (created.length) logFromReq(req, { action: 'create_course', entityType: 'course', detail: `Nhập hàng loạt ${created.length} môn học` });
+    res.status(201).json({
+      message: `Tạo thành công ${created.length}/${courses.length} môn học`,
+      created_count: created.length,
+      created,
+      errors: errors.length ? errors : undefined,
+    });
   } catch (err) {
     next(err);
   }
@@ -201,6 +332,7 @@ async function createClass(req, res, next) {
        VALUES ($1, $2, $3, $4, $5) RETURNING *`,
       [class_code, course_code, lecturer_id, room, semester]
     );
+    logFromReq(req, { action: 'create_class', entityType: 'class', entityId: result.rows[0].class_code, detail: `Tạo lớp học phần ${result.rows[0].class_code}` });
     res.status(201).json({ message: 'Tạo lớp học phần thành công', class: result.rows[0] });
   } catch (err) {
     next(err);
@@ -247,6 +379,7 @@ async function deleteCourse(req, res, next) {
     if (result.rows.length === 0) {
       return res.status(404).json({ message: 'Không tìm thấy môn học' });
     }
+    logFromReq(req, { action: 'delete_course', entityType: 'course', entityId: req.params.code, detail: `Xóa môn học ${req.params.code}` });
     res.json({ message: 'Đã xóa môn học' });
   } catch (err) {
     next(err);
@@ -368,6 +501,7 @@ async function deleteClass(req, res, next) {
     if (result.rows.length === 0) {
       return res.status(404).json({ message: 'Không tìm thấy lớp học phần' });
     }
+    logFromReq(req, { action: 'delete_class', entityType: 'class', entityId: req.params.code, detail: `Xóa lớp học phần ${req.params.code}` });
     res.json({ message: 'Đã xóa lớp học phần' });
   } catch (err) {
     next(err);
@@ -392,6 +526,51 @@ async function listStudents(req, res, next) {
 
     const result = await query(sql, params);
     res.json({ count: result.rows.length, students: result.rows });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// PATCH /api/admin/students/:id — cập nhật thông tin SV (ảnh hồ sơ, họ tên)
+// Body: { avatar_url?, full_name? }. avatar_url = null/'' để xóa ảnh.
+async function updateStudent(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { avatar_url, full_name } = req.body;
+
+    if (avatar_url === undefined && full_name === undefined) {
+      return res.status(400).json({ message: 'Không có trường nào để cập nhật' });
+    }
+    if (avatar_url !== undefined && avatar_url !== null && avatar_url !== '') {
+      const avatarErr = validateAvatar(avatar_url);
+      if (avatarErr) return res.status(400).json({ message: avatarErr });
+    }
+    if (full_name !== undefined && !String(full_name).trim()) {
+      return res.status(400).json({ message: 'Họ tên không được để trống' });
+    }
+
+    // Build câu UPDATE động theo trường được gửi
+    const sets = [];
+    const params = [];
+    if (avatar_url !== undefined) {
+      params.push(avatar_url || null);
+      sets.push(`avatar_url = $${params.length}`);
+    }
+    if (full_name !== undefined) {
+      params.push(String(full_name).trim());
+      sets.push(`full_name = $${params.length}`);
+    }
+    params.push(id);
+
+    const result = await query(
+      `UPDATE students SET ${sets.join(', ')} WHERE student_id = $${params.length}
+       RETURNING student_id, full_name, class_name, registration_status`,
+      params
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Không tìm thấy sinh viên' });
+    }
+    res.json({ message: 'Cập nhật sinh viên thành công', student: result.rows[0] });
   } catch (err) {
     next(err);
   }
@@ -431,8 +610,8 @@ async function createBulkLecturers(req, res, next) {
         const passwordHash = await bcrypt.hash(password, 10);
         await withTransaction(async (client) => {
           await client.query(
-            `INSERT INTO users (id, username, password_hash, role, status, created_at)
-             VALUES ($1, $2, $3, $4, $5, NOW())`,
+            `INSERT INTO users (id, username, password_hash, role, status, must_change_password, created_at)
+             VALUES ($1, $2, $3, $4, $5, true, NOW())`,
             [id, username, passwordHash, ROLES.LECTURER, USER_STATUS.ACTIVE]
           );
           await client.query(
@@ -446,6 +625,7 @@ async function createBulkLecturers(req, res, next) {
       }
     }
 
+    if (created.length) logFromReq(req, { action: 'create_account', entityType: 'user', detail: `Nhập hàng loạt ${created.length} giảng viên` });
     res.status(201).json({
       message: `Tạo thành công ${created.length}/${lecturers.length} giảng viên`,
       created_count: created.length,
@@ -497,8 +677,8 @@ async function createBulkStudents(req, res, next) {
         const passwordHash = await bcrypt.hash(password, 10);
         await withTransaction(async (client) => {
           await client.query(
-            `INSERT INTO users (id, username, password_hash, role, status, created_at)
-             VALUES ($1, $2, $3, $4, $5, NOW())`,
+            `INSERT INTO users (id, username, password_hash, role, status, must_change_password, created_at)
+             VALUES ($1, $2, $3, $4, $5, true, NOW())`,
             [id, username, passwordHash, ROLES.STUDENT, USER_STATUS.ACTIVE]
           );
           await client.query(
@@ -513,6 +693,7 @@ async function createBulkStudents(req, res, next) {
       }
     }
 
+    if (created.length) logFromReq(req, { action: 'create_account', entityType: 'user', detail: `Nhập hàng loạt ${created.length} sinh viên` });
     res.status(201).json({
       message: `Tạo thành công ${created.length}/${students.length} sinh viên`,
       created_count: created.length,
@@ -575,6 +756,7 @@ async function createBulkClasses(req, res, next) {
       }
     }
 
+    if (created.length) logFromReq(req, { action: 'create_class', entityType: 'class', detail: `Nhập hàng loạt ${created.length} lớp học phần` });
     res.status(201).json({
       message: `Tạo thành công ${created.length}/${classes.length} lớp học phần`,
       created_count: created.length,
@@ -586,7 +768,39 @@ async function createBulkClasses(req, res, next) {
   }
 }
 
+// GET /api/admin/activity-logs?action=&actor=&limit=&offset=
+// Nhật ký hoạt động (chỉ Super Admin — guard ở routes). Lọc theo action & actor.
+async function listActivityLogs(req, res, next) {
+  try {
+    const { action, actor, limit, offset } = req.query;
+    const where = [];
+    const params = [];
+    if (action) { params.push(action); where.push(`action = $${params.length}`); }
+    if (actor) {
+      params.push(`%${actor}%`);
+      where.push(`(actor_id ILIKE $${params.length} OR actor_name ILIKE $${params.length})`);
+    }
+    const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const off = Math.max(Number(offset) || 0, 0);
+
+    const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
+    const totalResult = await query(`SELECT COUNT(*)::int AS total FROM activity_logs ${whereSql}`, params);
+    const rowsResult = await query(
+      `SELECT log_id, actor_id, actor_name, actor_role, action, entity_type, entity_id, detail, created_at
+       FROM activity_logs ${whereSql}
+       ORDER BY created_at DESC, log_id DESC
+       LIMIT ${lim} OFFSET ${off}`,
+      params
+    );
+    res.json({ total: totalResult.rows[0].total, count: rowsResult.rows.length, logs: rowsResult.rows });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
+  createAdminAccount,
+  listActivityLogs,
   createLecturer,
   createStudent,
   createBulkLecturers,
@@ -594,6 +808,7 @@ module.exports = {
   listUsers,
   updateUserStatus,
   createCourse,
+  createBulkCourses,
   updateCourse,
   deleteCourse,
   createClass,
@@ -604,4 +819,5 @@ module.exports = {
   listLecturers,
   listClasses,
   listStudents,
+  updateStudent,
 };

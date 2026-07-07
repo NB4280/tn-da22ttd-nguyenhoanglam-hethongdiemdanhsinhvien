@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import api from "@/lib/axios";
-import { Download } from "lucide-react";
+import { exportToExcel } from "@/lib/excel";
+import { Download, FileSpreadsheet } from "lucide-react";
 
 interface ClassItem {
   class_code: string; course_name: string; room: string; enrolled_count: number;
@@ -76,6 +77,21 @@ export default function ReportsPage() {
     }
   };
 
+  const exportExcel = () => {
+    if (students.length === 0) { toast("Không có dữ liệu để xuất", "warning"); return; }
+    const rows = students.map((s) => ({
+      "Mã SV": s.student_id,
+      "Họ tên": s.full_name,
+      "Lớp": s.class_name,
+      "Tổng buổi": s.total_sessions,
+      "Có mặt": s.present,
+      "Muộn": s.late,
+      "Vắng": s.absent,
+      "Tỷ lệ (%)": s.attendance_rate ?? "",
+    }));
+    exportToExcel(`bao-cao-diem-danh${filters.class_code ? "-" + filters.class_code : ""}`, "Điểm danh", rows);
+  };
+
   const stats = [
     { label: "Sinh viên", value: summary?.total_students ?? 0, color: "text-gray-900" },
     { label: "Buổi học", value: summary?.total_sessions ?? 0, color: "text-gray-900" },
@@ -96,9 +112,14 @@ export default function ReportsPage() {
           <h1 className="text-2xl font-bold">Báo cáo điểm danh</h1>
           <p className="text-gray-500">Thống kê tỷ lệ tham dự theo lớp và khoảng thời gian</p>
         </div>
-        <Button variant="outline" onClick={exportCsv} loading={exporting} disabled={students.length === 0}>
-          <Download className="mr-2 h-4 w-4" /> Xuất CSV
-        </Button>
+        <div className="flex gap-2">
+          <Button onClick={exportExcel} disabled={students.length === 0}>
+            <FileSpreadsheet className="mr-2 h-4 w-4" /> Xuất Excel
+          </Button>
+          <Button variant="outline" onClick={exportCsv} loading={exporting} disabled={students.length === 0}>
+            <Download className="mr-2 h-4 w-4" /> Xuất CSV
+          </Button>
+        </div>
       </div>
 
       {/* Bộ lọc */}

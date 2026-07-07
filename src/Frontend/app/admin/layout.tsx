@@ -1,5 +1,5 @@
 import DashboardLayout from "@/components/layout/DashboardLayout";
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
-  return <DashboardLayout requiredRole="admin">{children}</DashboardLayout>;
+  return <DashboardLayout requiredRole={["admin", "manager"]}>{children}</DashboardLayout>;
 }

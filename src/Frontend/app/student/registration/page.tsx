@@ -21,6 +21,7 @@ export default function RegistrationPage() {
   const { toast } = useToast();
   const [activeSession, setActiveSession] = useState<any>(null);
   const [myStatus, setMyStatus] = useState<string | null>(null);
+  const [rejectionReason, setRejectionReason] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ success: boolean; message: string } | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
@@ -35,6 +36,7 @@ export default function RegistrationPage() {
         const res = await api.get("/api/registration/active");
         setActiveSession(res.data.has_active_session ? res.data.session : null);
         setMyStatus(res.data.my_registration_status);
+        setRejectionReason(res.data.my_rejection_reason || null);
       } catch {
         toast("Không tải được thông tin đợt đăng ký", "error");
       }
@@ -76,6 +78,7 @@ export default function RegistrationPage() {
       const res = await api.post("/api/registration/scan", { images });
       setResult({ success: true, message: res.data.message });
       setMyStatus("pending");
+      setRejectionReason(null);
       setCaptured({});
       setCurrentAngle(ANGLES[0].key);
       toast("Đăng ký khuôn mặt thành công!", "success");
@@ -168,6 +171,14 @@ export default function RegistrationPage() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
+                {/* Lý do bị từ chối lần trước — nhắc SV khắc phục */}
+                {myStatus === "rejected" && rejectionReason && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm">
+                    <span className="font-medium text-red-800">Lý do bị từ chối:</span>{" "}
+                    <span className="text-red-700">{rejectionReason}</span>
+                  </div>
+                )}
+
                 {/* Thanh tiến độ 5 góc */}
                 <div className="flex flex-wrap gap-2">
                   {ANGLES.map((a) => {

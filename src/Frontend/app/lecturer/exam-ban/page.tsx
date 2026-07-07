@@ -11,6 +11,7 @@ export default function LecturerExamBanPage() {
       <ExamBanReport
         classesEndpoint="/api/lecturer/classes"
         reportEndpoint="/api/lecturer/reports/exam-ban"
+        detailEndpoint="/api/lecturer/reports/attendance-detail"
       />
     </div>
   );

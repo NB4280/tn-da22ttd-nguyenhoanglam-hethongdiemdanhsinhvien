@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { useAuthStore } from "@/store/authStore";
+import { useAuthStore, roleHome } from "@/store/authStore";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -38,7 +38,7 @@ export default function LoginPage() {
       const res = await api.post("/api/auth/login", { username, password });
       setAuth(res.data.user, res.data.token);
       toast("Đăng nhập thành công!", "success");
-      router.replace(`/${res.data.user.role}`);
+      router.replace(roleHome(res.data.user.role));
     } catch (err: any) {
       toast(err.response?.data?.message || "Đăng nhập thất bại", "error");
     } finally {

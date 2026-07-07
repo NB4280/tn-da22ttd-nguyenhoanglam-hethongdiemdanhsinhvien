@@ -3,6 +3,14 @@ import { useRef, useEffect, useState, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Camera, CameraOff, SwitchCamera, ScanLine } from "lucide-react";
 
+export type OverlayColor = "green" | "amber" | "red" | "gray";
+export interface OverlayFace {
+  /** [x1, y1, x2, y2] theo toạ độ ảnh gốc (sourceWidth × sourceHeight) */
+  bbox: [number, number, number, number];
+  label: string;
+  color: OverlayColor;
+}
+
 interface Props {
   onCapture: (base64: string) => void;
   loading?: boolean;
@@ -11,7 +19,19 @@ interface Props {
   autoCapture?: boolean;
   /** Khoảng thời gian giữa các lần quét tự động (ms) */
   autoIntervalMs?: number;
+  /** Danh sách khung focus vẽ đè lên video (mỗi khuôn mặt 1 khung) */
+  overlay?: OverlayFace[];
+  /** Kích thước ảnh gốc mà bbox trong overlay tham chiếu (để scale đúng) */
+  sourceWidth?: number;
+  sourceHeight?: number;
 }
+
+const OVERLAY_COLORS: Record<OverlayColor, string> = {
+  green: "#10b981",
+  amber: "#f59e0b",
+  red: "#ef4444",
+  gray: "#94a3b8",
+};
 
 const selectCls =
   "h-9 w-full max-w-md rounded-lg border border-slate-300 bg-white px-3 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500/60 focus:border-blue-500";
@@ -22,9 +42,13 @@ export default function CameraCapture({
   captureLabel = "Chụp ảnh",
   autoCapture = false,
   autoIntervalMs = 2500,
+  overlay,
+  sourceWidth = 640,
+  sourceHeight = 480,
 }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [active, setActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,6 +154,83 @@ export default function CameraCapture({
     return () => clearInterval(timer);
   }, [autoCapture, active, autoIntervalMs, capture]);
 
+  // Vẽ các khung focus lên canvas overlay.
+  // Xử lý object-cover (ảnh gốc scale phủ kín khung) + lật gương (video mirror)
+  // để khung bám đúng khuôn mặt và CHỮ KHÔNG bị ngược (canvas không CSS-mirror).
+  const drawOverlay = useCallback(() => {
+    const canvas = overlayRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return;
+
+    const dispW = video.clientWidth;
+    const dispH = video.clientHeight;
+    if (!dispW || !dispH) return;
+
+    // Khớp độ phân giải canvas với kích thước hiển thị (nét trên màn Retina)
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== dispW * dpr || canvas.height !== dispH * dpr) {
+      canvas.width = dispW * dpr;
+      canvas.height = dispH * dpr;
+      canvas.style.width = `${dispW}px`;
+      canvas.style.height = `${dispH}px`;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, dispW, dispH);
+    if (!overlay || overlay.length === 0) return;
+
+    // object-cover: scale phủ kín + căn giữa (offset có thể âm nếu bị cắt)
+    const scale = Math.max(dispW / sourceWidth, dispH / sourceHeight);
+    const offsetX = (dispW - sourceWidth * scale) / 2;
+    const offsetY = (dispH - sourceHeight * scale) / 2;
+
+    ctx.font = "600 13px system-ui, sans-serif";
+    ctx.textBaseline = "top";
+
+    for (const face of overlay) {
+      const [x1, y1, x2, y2] = face.bbox;
+      const w = (x2 - x1) * scale;
+      const h = (y2 - y1) * scale;
+      const top = offsetY + y1 * scale;
+      // Lật gương theo trục X: cạnh trái sau khi mirror = dispW - (offset + x2*scale)
+      const left = dispW - (offsetX + x2 * scale);
+      const color = OVERLAY_COLORS[face.color];
+
+      // Khung
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = color;
+      ctx.strokeRect(left, top, w, h);
+
+      // Nhãn (nền màu + chữ trắng), đặt phía trên khung, kẹp trong viewport
+      const padX = 6;
+      const textW = ctx.measureText(face.label).width;
+      const labelW = textW + padX * 2;
+      const labelH = 20;
+      const labelX = Math.max(0, Math.min(left, dispW - labelW));
+      const labelY = top - labelH >= 0 ? top - labelH : top + h;
+      ctx.fillStyle = color;
+      ctx.fillRect(labelX, labelY, labelW, labelH);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(face.label, labelX + padX, labelY + 3);
+    }
+  }, [overlay, sourceWidth, sourceHeight]);
+
+  // Vẽ lại khi overlay đổi / camera bật / có stream mới
+  useEffect(() => {
+    drawOverlay();
+  }, [drawOverlay, active, tick]);
+
+  // Vẽ lại khi kích thước video thay đổi (responsive)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => drawOverlay());
+    ro.observe(video);
+    return () => ro.disconnect();
+  }, [drawOverlay, active]);
+
   // Dọn dẹp khi unmount
   useEffect(() => () => stopCamera(), [stopCamera]);
 
@@ -151,18 +252,15 @@ export default function CameraCapture({
           </div>
         )}
 
-        {/* Overlay hướng dẫn (khung oval) */}
-        {active && (
+        {/* Canvas overlay vẽ khung focus theo từng khuôn mặt (chế độ điểm danh) */}
+        {active && autoCapture && (
+          <canvas ref={overlayRef} className="absolute inset-0 h-full w-full pointer-events-none" />
+        )}
+
+        {/* Overlay hướng dẫn (khung oval) — chỉ ở chế độ chụp thủ công (đăng ký) */}
+        {active && !autoCapture && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-            <div
-              className={`h-48 w-40 rounded-full border-2 border-dashed ${
-                autoCapture
-                  ? loading
-                    ? "border-emerald-400 animate-pulse"
-                    : "border-white/70"
-                  : "border-white/60"
-              }`}
-            />
+            <div className="h-48 w-40 rounded-full border-2 border-dashed border-white/60" />
           </div>
         )}
 

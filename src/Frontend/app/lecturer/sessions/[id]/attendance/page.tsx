@@ -6,9 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/components/ui/toast";
-import CameraCapture from "@/components/camera/CameraCapture";
+import CameraCapture, { OverlayFace } from "@/components/camera/CameraCapture";
 import api from "@/lib/axios";
-import { ArrowLeft, Users, Pencil, X, Play, Square, Search, ScanFace, CheckCircle2 } from "lucide-react";
+import { exportToExcel } from "@/lib/excel";
+import { ArrowLeft, Users, Pencil, X, Play, Square, Search, ScanFace, RefreshCw, FileSpreadsheet } from "lucide-react";
 
 interface AttendanceRecord {
   student_id: string; full_name: string; class_name: string;
@@ -26,9 +27,6 @@ const statusMeta: Record<string, { label: string; variant: any; row: string; dot
 const selectCls =
   "flex h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500/60 focus:border-blue-500";
 
-const initials = (name: string) =>
-  name.trim().split(/\s+/).slice(-2).map((w) => w[0]).join("").toUpperCase();
-
 export default function AttendancePage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
@@ -38,11 +36,17 @@ export default function AttendancePage() {
   const [processing, setProcessing] = useState(false);
   const [opening, setOpening] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [lastResult, setLastResult] = useState<any>(null);
+  const [reloading, setReloading] = useState(false);
   const [search, setSearch] = useState("");
-  // SV vừa được nhận diện (để highlight dòng + chống spam toast)
-  const [justRecognized, setJustRecognized] = useState<string | null>(null);
-  const lastToastStudent = useRef<string | null>(null);
+  // Khung focus + kích thước ảnh gốc (để CameraCapture vẽ đúng vị trí)
+  const [overlay, setOverlay] = useState<OverlayFace[]>([]);
+  const [frameSize, setFrameSize] = useState({ w: 640, h: 480 });
+  // Tóm tắt khung hình gần nhất
+  const [frame, setFrame] = useState<{ faceCount: number; matched: number; names: string[] } | null>(null);
+  // SV vừa được nhận diện trong khung này (highlight nhiều dòng roster)
+  const [recognizedIds, setRecognizedIds] = useState<string[]>([]);
+  // Các SV đã toast trong buổi (chống spam toast qua các khung liên tiếp)
+  const toastedRef = useRef<Set<string>>(new Set());
 
   // Sửa / thêm điểm danh thủ công
   const [editTarget, setEditTarget] = useState<AttendanceRecord | null>(null);
@@ -77,12 +81,26 @@ export default function AttendancePage() {
     } catch (e: any) { toast(e.response?.data?.message || "Lỗi khi mở buổi", "error"); }
     finally { setOpening(false); }
   };
+  // Nạp lại danh sách vào AI khi có SV mới được duyệt mặt / ghi danh giữa buổi
+  const reloadGallery = async () => {
+    setReloading(true);
+    try {
+      const res = await api.patch(`/api/lecturer/sessions/${id}/reload`);
+      toast(res.data.message, "success");
+    } catch (e: any) { toast(e.response?.data?.message || "Không nạp lại được danh sách", "error"); }
+    finally { setReloading(false); }
+  };
   const closeSession = async () => {
     if (!confirm("Đóng buổi điểm danh? Camera sẽ ngừng nhận diện.")) return;
     setClosing(true);
     try {
       await api.patch(`/api/lecturer/sessions/${id}/close`);
       toast("Đã đóng buổi điểm danh", "success");
+      // Dọn trạng thái nhận diện của buổi
+      setOverlay([]);
+      setFrame(null);
+      setRecognizedIds([]);
+      toastedRef.current.clear();
       fetchRecords();
     } catch (e: any) { toast(e.response?.data?.message || "Lỗi", "error"); }
     finally { setClosing(false); }
@@ -93,23 +111,48 @@ export default function AttendancePage() {
     try {
       const res = await api.post("/api/attendance/check-in", { image: base64, session_id: Number(id) });
       const data = res.data;
-      setLastResult(data);
+      const faces: any[] = data.faces || [];
 
-      if (data.success) {
-        setJustRecognized(data.student_id);
-        if (lastToastStudent.current !== data.student_id) {
-          lastToastStudent.current = data.student_id;
-          const late = data.status === "late";
-          toast(`✅ ${data.full_name} — ${data.re_checked_in ? "Điểm danh lại · " : ""}${late ? "Muộn" : "Có mặt"}`, "success");
-        }
-        fetchRecords();
-      } else if (data.already_checked_in) {
-        setJustRecognized(data.student_id);
-        if (lastToastStudent.current !== data.student_id) {
-          lastToastStudent.current = data.student_id;
-          toast(`${data.full_name} đã điểm danh rồi`, "warning");
+      setFrameSize({ w: data.image_width || 640, h: data.image_height || 480 });
+
+      // Dựng khung focus cho từng mặt
+      const boxes: OverlayFace[] = faces.map((f) => {
+        if (f.reason === "spoof") return { bbox: f.bbox, label: "Giả mạo", color: "red" as const };
+        if (f.reason === "unknown") return { bbox: f.bbox, label: "Không rõ", color: "gray" as const };
+        if (f.reason === "already")
+          return { bbox: f.bbox, label: `${f.full_name} · đã điểm danh`, color: "amber" as const };
+        // checked_in / re_checked_in / duplicate → xanh
+        const late = f.status === "late";
+        const suffix = f.reason === "duplicate" ? "" : late ? " · Muộn" : " · Có mặt";
+        return { bbox: f.bbox, label: `${f.full_name}${suffix}`, color: "green" as const };
+      });
+      setOverlay(boxes);
+
+      // Highlight roster + tóm tắt khung
+      const matchedFaces = faces.filter((f) => f.matched && f.is_real !== false && f.student_id);
+      const names = Array.from(new Set(matchedFaces.map((f) => f.full_name)));
+      setRecognizedIds(matchedFaces.map((f) => f.student_id));
+      setFrame({ faceCount: data.face_count || faces.length, matched: names.length, names });
+
+      // Toast cho SV MỚI được ghi (chống spam qua các khung)
+      const freshlyRecorded = faces.filter(
+        (f) => f.reason === "checked_in" || f.reason === "re_checked_in"
+      );
+      const newNames: string[] = [];
+      for (const f of freshlyRecorded) {
+        if (!toastedRef.current.has(f.student_id)) {
+          toastedRef.current.add(f.student_id);
+          const late = f.status === "late";
+          newNames.push(`${f.full_name}${late ? " (muộn)" : ""}`);
         }
       }
+      if (newNames.length === 1) toast(`✅ ${newNames[0]} — điểm danh`, "success");
+      else if (newNames.length > 1) toast(`✅ ${newNames.length} SV vừa điểm danh: ${newNames.join(", ")}`, "success");
+
+      // Cảnh báo giả mạo (chỉ toast 1 lần/khung nếu có)
+      if (faces.some((f) => f.reason === "spoof")) toast("Phát hiện ảnh giả mạo", "warning");
+
+      if (freshlyRecorded.length > 0) fetchRecords({ silent: true });
     } catch (e: any) {
       toast(e.response?.data?.message || "Lỗi khi điểm danh", "error");
     } finally {
@@ -167,9 +210,26 @@ export default function AttendancePage() {
       return a.full_name.localeCompare(b.full_name);
     });
 
+  const exportExcel = () => {
+    if (records.length === 0) { toast("Không có dữ liệu để xuất", "warning"); return; }
+    const rows = records.map((r) => ({
+      "Mã SV": r.student_id,
+      "Họ tên": r.full_name,
+      "Trạng thái": r.status ? (statusMeta[r.status]?.label || r.status) : "Vắng",
+      "Giờ điểm danh": r.check_in_time ? new Date(r.check_in_time).toLocaleString("vi-VN") : "",
+      "Ghi chú": r.note || "",
+    }));
+    const dateStr = session?.session_date ? new Date(session.session_date).toLocaleDateString("vi-VN").replace(/\//g, "-") : "";
+    exportToExcel(`diem-danh-${session?.class_code || id}${dateStr ? "-" + dateStr : ""}`, "Điểm danh", rows);
+  };
+
   const isActive = !!session?.is_active;
-  const lastStudent = lastResult?.success || lastResult?.already_checked_in
-    ? records.find((r) => r.student_id === lastResult.student_id)
+  // Khung giờ được phép mở buổi (BE trả open_from/open_until/can_open_now)
+  const fmtWin = (iso?: string) =>
+    iso ? new Date(iso).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }) : "";
+  const canOpenNow = session?.can_open_now !== false; // mặc định cho phép nếu chưa rõ
+  const windowText = session?.open_from && session?.open_until
+    ? `${fmtWin(session.open_from)} – ${fmtWin(session.open_until)}`
     : null;
 
   return (
@@ -193,14 +253,31 @@ export default function AttendancePage() {
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-sm font-medium text-emerald-700">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" /> Đang mở
               </span>
+              <Button variant="outline" size="sm" onClick={reloadGallery} loading={reloading}
+                title="Nạp lại khi có SV mới được duyệt khuôn mặt giữa buổi">
+                <RefreshCw className="mr-1 h-3.5 w-3.5" /> Nạp lại DS
+              </Button>
               <Button variant="destructive" size="sm" onClick={closeSession} loading={closing}>
                 <Square className="mr-1 h-3.5 w-3.5" /> Đóng buổi
               </Button>
             </>
           ) : (
-            <Button variant="success" onClick={openSession} loading={opening}>
-              <Play className="mr-1.5 h-4 w-4" /> Mở buổi điểm danh
-            </Button>
+            <div className="flex flex-col items-end gap-1">
+              <Button
+                variant="success"
+                onClick={openSession}
+                loading={opening}
+                disabled={!canOpenNow}
+                title={!canOpenNow && windowText ? `Chỉ mở được trong khung giờ: ${windowText}` : undefined}
+              >
+                <Play className="mr-1.5 h-4 w-4" /> Mở buổi điểm danh
+              </Button>
+              {windowText && (
+                <p className={`text-xs ${canOpenNow ? "text-slate-400" : "text-red-500"}`}>
+                  {canOpenNow ? "Khung giờ mở: " : "Ngoài khung giờ · mở được: "}{windowText}
+                </p>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -216,7 +293,15 @@ export default function AttendancePage() {
             </CardHeader>
             <CardContent>
               {isActive ? (
-                <CameraCapture onCapture={handleCapture} loading={processing} autoCapture autoIntervalMs={2000} />
+                <CameraCapture
+                  onCapture={handleCapture}
+                  loading={processing}
+                  autoCapture
+                  autoIntervalMs={2500}
+                  overlay={overlay}
+                  sourceWidth={frameSize.w}
+                  sourceHeight={frameSize.h}
+                />
               ) : (
                 <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg bg-slate-100 text-center">
                   <Play className="h-10 w-10 text-slate-300" />
@@ -227,38 +312,29 @@ export default function AttendancePage() {
             </CardContent>
           </Card>
 
-          {/* Vừa nhận diện — thẻ lớn, nhấp nháy khi có SV mới */}
+          {/* Tóm tắt khung hình gần nhất */}
           {isActive && (
-            <Card
-              key={justRecognized || "idle"}
-              className={lastStudent ? "border-emerald-300 bg-emerald-50/50 animate-fade-in" : ""}
-            >
+            <Card className={frame && frame.matched > 0 ? "border-emerald-300 bg-emerald-50/50" : ""}>
               <CardContent className="flex items-center gap-4 py-4">
-                {lastStudent ? (
+                {frame && frame.faceCount > 0 ? (
                   <>
-                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 text-lg font-bold text-white">
-                      {initials(lastStudent.full_name)}
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-500 to-indigo-600 text-lg font-bold text-white">
+                      {frame.faceCount}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-emerald-600">Vừa nhận diện</p>
-                      <p className="truncate text-lg font-bold text-slate-900">{lastStudent.full_name}</p>
-                      <p className="text-xs text-slate-500">{lastStudent.student_id}</p>
-                    </div>
-                    <div className="text-right">
-                      <Badge variant={statusMeta[lastResult.status || lastStudent.status || "present"]?.variant || "success"}>
-                        {lastResult.already_checked_in ? "Đã điểm danh" : statusMeta[lastResult.status || "present"]?.label}
-                      </Badge>
-                      {lastResult.similarity != null && (
-                        <p className="mt-1 text-xs text-slate-400">độ khớp {Math.round(lastResult.similarity * 100)}%</p>
-                      )}
+                      <p className="text-[11px] font-medium uppercase tracking-wide text-blue-600">Khung hình gần nhất</p>
+                      <p className="text-sm font-semibold text-slate-900">
+                        {frame.faceCount} khuôn mặt · nhận diện {frame.matched} SV
+                      </p>
+                      <p className="truncate text-xs text-slate-500">
+                        {frame.names.length > 0 ? frame.names.join(", ") : "Không nhận ra SV nào trong lớp"}
+                      </p>
                     </div>
                   </>
                 ) : (
                   <div className="flex w-full items-center justify-center gap-2 py-1 text-sm text-slate-400">
                     <span className="h-2 w-2 animate-pulse rounded-full bg-blue-400" />
-                    {lastResult && !lastResult.success && !lastResult.already_checked_in
-                      ? lastResult.message
-                      : "Đang quét… đưa khuôn mặt vào khung hình"}
+                    {frame ? "Không phát hiện khuôn mặt" : "Đang quét… đưa khuôn mặt vào khung hình"}
                   </div>
                 )}
               </CardContent>
@@ -301,9 +377,14 @@ export default function AttendancePage() {
           {/* Roster */}
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <Users className="h-4 w-4" /> Danh sách lớp
-              </CardTitle>
+              <div className="flex items-center justify-between">
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Users className="h-4 w-4" /> Danh sách lớp
+                </CardTitle>
+                <Button size="sm" variant="outline" onClick={exportExcel} disabled={records.length === 0}>
+                  <FileSpreadsheet className="mr-1 h-3.5 w-3.5" /> Excel
+                </Button>
+              </div>
               <div className="relative pt-2">
                 <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <Input className="pl-8" placeholder="Tìm tên / mã SV..." value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -318,7 +399,7 @@ export default function AttendancePage() {
                 <ul className="divide-y divide-slate-100 text-sm">
                   {filtered.map((r) => {
                     const meta = statusMeta[r.status || "absent"];
-                    const highlight = justRecognized === r.student_id;
+                    const highlight = recognizedIds.includes(r.student_id);
                     const done = r.status === "present" || r.status === "late";
                     return (
                       <li

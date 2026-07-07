@@ -1,6 +1,7 @@
 // Module Admin: quản lý đợt đăng ký khuôn mặt
 // Admin mở/đóng đợt, xem danh sách, đặt thời hạn
 const { query } = require('../config/db');
+const { logFromReq } = require('../services/activityLog');
 
 // POST /api/admin/registration-sessions
 // Body: { title, start_date, end_date }
@@ -30,6 +31,7 @@ async function createRegistrationSession(req, res, next) {
       [title, start, end]
     );
 
+    logFromReq(req, { action: 'create_registration_session', entityType: 'registration_session', entityId: result.rows[0].reg_session_id, detail: `Tạo đợt đăng ký "${title}"` });
     res.status(201).json({
       message: 'Tạo đợt đăng ký thành công',
       session: result.rows[0],
@@ -101,6 +103,7 @@ async function toggleRegistrationSession(req, res, next) {
       return res.status(404).json({ message: 'Không tìm thấy đợt đăng ký' });
     }
 
+    logFromReq(req, { action: 'toggle_registration_session', entityType: 'registration_session', entityId: id, detail: `${is_active ? 'Mở' : 'Đóng'} đợt đăng ký "${result.rows[0].title}"` });
     res.json({
       message: is_active ? 'Đã mở đợt đăng ký' : 'Đã đóng đợt đăng ký',
       session: result.rows[0],

@@ -34,9 +34,12 @@ class Settings:
     ANTI_SPOOFING_THRESHOLD: float = float(os.getenv("ANTI_SPOOFING_THRESHOLD", 0.6))
 
     # Face Recognition
-    # Ngưỡng cosine. Đăng ký đa góc (MAX qua 5 góc) làm điểm khớp cao lên → đặt
-    # 0.45 (thay vì 0.4) để giảm nhận nhầm. Tinh chỉnh thêm sau khi có dữ liệu thật.
-    RECOGNITION_THRESHOLD: float = float(os.getenv("RECOGNITION_THRESHOLD", 0.45))
+    # Ngưỡng cosine tối thiểu để coi là khớp. Đăng ký đa góc (MAX qua 5 góc) làm
+    # điểm khớp cao lên → đặt 0.5 để giảm nhận nhầm. Tinh chỉnh sau khi có dữ liệu thật.
+    RECOGNITION_THRESHOLD: float = float(os.getenv("RECOGNITION_THRESHOLD", 0.5))
+    # Margin chống nhận nhầm: người khớp nhất (top-1) phải hơn người thứ nhì (top-2)
+    # ít nhất chừng này thì mới nhận. 0 = tắt. 0.08 = mức "cân bằng".
+    RECOGNITION_MARGIN: float = float(os.getenv("RECOGNITION_MARGIN", 0.08))
 
     # Session Store
     SESSION_STORE: str = os.getenv("SESSION_STORE", "memory")

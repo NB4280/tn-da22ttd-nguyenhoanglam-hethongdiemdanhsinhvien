@@ -2,7 +2,8 @@
 
 // Vai trò người dùng
 const ROLES = {
-  ADMIN: 'admin',
+  ADMIN: 'admin',       // Quản trị hệ thống (Super Admin) — quyền cao nhất
+  MANAGER: 'manager',   // Quản trị viên — quản lý GV/SV/lớp, KHÔNG quản lý tài khoản cấp quản trị
   LECTURER: 'lecturer',
   STUDENT: 'student',
 };
@@ -48,4 +49,22 @@ const EXAM_BAN = {
   DEFAULT_THRESHOLD_PERCENT: Number(process.env.EXAM_BAN_THRESHOLD || 20),
 };
 
-module.exports = { ROLES, USER_STATUS, REGISTRATION_STATUS, ATTENDANCE_STATUS, FACE_ANGLES, ADAPTIVE, EXAM_BAN };
+// Khung giờ được phép MỞ 1 phiên điểm danh (GV chỉ mở được trong khung này; giờ khác chặn).
+// Mỗi phiên là 1 lần điểm danh điểm-thời-gian (đầu buổi / cuối buổi), nên khung giờ mở
+// là khoảng CỐ ĐỊNH quanh start_time, ĐỘC LẬP với số tiết (số tiết chỉ dùng tính cấm thi).
+// GV mở được từ (start − OPEN_EARLY) tới (start + OPEN_WINDOW).
+const SESSION_TIMING = {
+  OPEN_EARLY_MINUTES: Number(process.env.SESSION_OPEN_EARLY_MINUTES || 15),  // mở sớm trước giờ bắt đầu
+  OPEN_WINDOW_MINUTES: Number(process.env.SESSION_OPEN_WINDOW_MINUTES || 60), // độ dài khung mở tính từ giờ bắt đầu
+};
+
+// Buổi học: admin chỉ chọn Sáng/Chiều, hệ thống tự tạo 2 phiên (đầu + cuối) với
+// giờ định sẵn. Mỗi phiên SHIFT_PERIODS_PER_PHASE tiết → buổi = 2 phiên × số tiết.
+// Giờ có thể chỉnh qua .env (HH:MM 24h).
+const SHIFTS = {
+  morning:   { key: 'morning',   label: 'Sáng',  start: process.env.SHIFT_MORNING_START   || '07:00', end: process.env.SHIFT_MORNING_END   || '10:00' },
+  afternoon: { key: 'afternoon', label: 'Chiều', start: process.env.SHIFT_AFTERNOON_START || '13:00', end: process.env.SHIFT_AFTERNOON_END || '16:00' },
+};
+const SHIFT_PERIODS_PER_PHASE = Number(process.env.SHIFT_PERIODS_PER_PHASE || 2);
+
+module.exports = { ROLES, USER_STATUS, REGISTRATION_STATUS, ATTENDANCE_STATUS, FACE_ANGLES, ADAPTIVE, EXAM_BAN, SESSION_TIMING, SHIFTS, SHIFT_PERIODS_PER_PHASE };

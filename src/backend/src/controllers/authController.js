@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { query } = require('../config/db');
 const { USER_STATUS } = require('../utils/constants');
+const { logActivity, logFromReq } = require('../services/activityLog');
 
 // Tạo JWT từ thông tin user
 function signToken(user) {
@@ -41,9 +42,10 @@ async function login(req, res, next) {
     }
 
     const token = signToken(user);
+    logActivity({ actorId: user.id, actorName: user.username, actorRole: user.role, action: 'login', entityType: 'user', entityId: user.id, detail: `Đăng nhập` });
     res.json({
       message: 'Đăng nhập thành công',
-      user: { id: user.id, username: user.username, role: user.role, status: user.status },
+      user: { id: user.id, username: user.username, role: user.role, status: user.status, must_change_password: user.must_change_password },
       token,
     });
   } catch (err) {
@@ -55,7 +57,7 @@ async function login(req, res, next) {
 async function me(req, res, next) {
   try {
     const result = await query(
-      'SELECT id, username, role, status, created_at FROM users WHERE id = $1',
+      'SELECT id, username, role, status, must_change_password, created_at FROM users WHERE id = $1',
       [req.user.id]
     );
     if (result.rows.length === 0) {
@@ -92,8 +94,10 @@ async function changePassword(req, res, next) {
     }
 
     const newHash = await bcrypt.hash(newPassword, 10);
-    await query('UPDATE users SET password_hash = $1 WHERE id = $2', [newHash, req.user.id]);
+    // Đổi mật khẩu xong → tắt cờ buộc đổi (qua được cổng đăng nhập đầu).
+    await query('UPDATE users SET password_hash = $1, must_change_password = false WHERE id = $2', [newHash, req.user.id]);
 
+    logFromReq(req, { action: 'change_password', entityType: 'user', entityId: req.user.id, detail: 'Đổi mật khẩu' });
     res.json({ message: 'Đổi mật khẩu thành công' });
   } catch (err) {
     next(err);

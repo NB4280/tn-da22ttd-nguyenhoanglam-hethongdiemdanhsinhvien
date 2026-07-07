@@ -4,6 +4,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
+import BulkAccountImport from "@/components/admin/BulkAccountImport";
 import api from "@/lib/axios";
 import { Plus, GraduationCap, Pencil, Trash2 } from "lucide-react";
 
@@ -160,6 +161,20 @@ export default function CohortsPage() {
           </table>
         </CardContent>
       </Card>
+
+      {/* Nhập hàng loạt từ Excel */}
+      <BulkAccountImport
+        endpoint="/api/admin/cohorts/bulk"
+        payloadKey="cohorts"
+        templateName="mau-lop-sinh-hoat.xlsx"
+        noun="lớp sinh hoạt"
+        fields={[
+          { key: "class_name", label: "Mã lớp SH" },
+          { key: "advisor_id", label: "Mã cố vấn (GV)" },
+        ]}
+        sampleRow={{ class_name: "CNTT-K22", advisor_id: lecturers[0]?.lecturer_id || "GV01" }}
+        onDone={fetchCohorts}
+      />
     </div>
   );
 }

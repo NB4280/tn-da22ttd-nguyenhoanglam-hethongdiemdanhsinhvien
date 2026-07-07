@@ -64,18 +64,26 @@ class RecognizeRequest(BaseModel):
     check_liveness: bool = Field(True, description="Có kiểm tra chống giả mạo không")
 
 
-class RecognizeResponse(BaseModel):
-    success: bool
-    face_detected: bool = False
-    is_real: bool = True
-    liveness_score: float = 1.0
-    liveness_skipped: bool = False
-    matched: bool = False            # True nếu tìm thấy sinh viên khớp
+class FaceResult(BaseModel):
+    """Kết quả nhận diện cho MỘT khuôn mặt trong khung hình."""
+    bbox: list[int]                          # [x1, y1, x2, y2] theo ảnh gốc
+    matched: bool = False                    # True nếu khớp 1 SV trong buổi
     student_id: Optional[str] = None
     full_name: Optional[str] = None
     similarity: Optional[float] = None
-    # Embedding 512-D của ảnh vừa quét (chỉ trả khi matched) — dùng cho "học thích nghi"
+    is_real: bool = True                     # kết quả anti-spoofing (chỉ chạy khi matched)
+    liveness_score: float = 1.0
+    liveness_skipped: bool = False
+    # Embedding 512-D (chỉ trả khi matched & is_real) — dùng cho "học thích nghi"
     embedding: Optional[list[float]] = None
+
+
+class RecognizeResponse(BaseModel):
+    success: bool
+    face_count: int = 0                      # số khuôn mặt phát hiện được
+    faces: list[FaceResult] = []             # kết quả từng mặt (để vẽ khung + ghi điểm danh)
+    image_width: int = 0                     # kích thước ảnh gốc — để frontend scale bbox
+    image_height: int = 0
     message: Optional[str] = None
 
 

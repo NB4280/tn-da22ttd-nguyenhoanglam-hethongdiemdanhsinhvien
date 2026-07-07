@@ -72,6 +72,7 @@ def find_best_match(
     query_embedding: list[float],
     students: list[dict],
     threshold: float,
+    margin: float = 0.0,
 ) -> dict | None:
     """
     So khớp embedding với danh sách sinh viên bằng cosine similarity.
@@ -79,19 +80,23 @@ def find_best_match(
     Mỗi sinh viên có thể có NHIỀU embedding (đăng ký đa góc). So khớp với tất cả
     các góc của từng SV rồi lấy điểm cao nhất (MAX) — chỉ cần 1 góc khớp là nhận ra.
 
+    Chống nhận nhầm bằng "margin": chỉ nhận khi người khớp nhất (top-1) hơn người
+    thứ nhì (top-2) ít nhất `margin`. Nếu 2 SV có ngoại hình gần giống nhau khiến
+    điểm sát nhau → trả None (thà bỏ sót còn hơn gán nhầm).
+
     Args:
         query_embedding: embedding 512-D trích từ ảnh đầu vào
         students: list[{ student_id, full_name, embeddings: list[list[float]] }]
                   (hỗ trợ cả key cũ 'embedding': list[float])
-        threshold: ngưỡng tối thiểu để coi là khớp
+        threshold: ngưỡng cosine tối thiểu để coi là khớp
+        margin: khoảng cách tối thiểu giữa top-1 và top-2 (0 = tắt kiểm tra margin)
 
     Returns:
         dict { student_id, full_name, similarity } nếu tìm thấy,
-        None nếu không có ai vượt ngưỡng
+        None nếu không ai vượt ngưỡng hoặc top-1 và top-2 quá sát nhau
     """
-    best_similarity = -1.0
-    best_student = None
-
+    # Tính similarity tốt nhất (MAX qua các góc) cho TỪNG sinh viên
+    scored = []  # [(similarity, student)]
     for student in students:
         # Lấy danh sách vector của SV: ưu tiên 'embeddings' (đa góc), fallback 'embedding' (cũ)
         vecs = student.get("embeddings")
@@ -102,12 +107,23 @@ def find_best_match(
             continue
 
         sim = max(cosine_similarity(query_embedding, v) for v in vecs)
-        if sim > best_similarity:
-            best_similarity = sim
-            best_student = student
+        scored.append((sim, student))
 
-    if best_student is None or best_similarity < threshold:
+    if not scored:
         return None
+
+    # Xếp theo similarity giảm dần → lấy top-1, top-2
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_similarity, best_student = scored[0]
+
+    if best_similarity < threshold:
+        return None
+
+    # Kiểm tra margin: top-1 phải hơn top-2 ít nhất `margin` (nếu có >1 SV)
+    if margin > 0 and len(scored) >= 2:
+        second_similarity = scored[1][0]
+        if best_similarity - second_similarity < margin:
+            return None
 
     return {
         "student_id": best_student["student_id"],

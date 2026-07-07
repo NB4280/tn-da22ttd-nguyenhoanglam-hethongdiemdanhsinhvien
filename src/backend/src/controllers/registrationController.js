@@ -29,7 +29,7 @@ async function getActiveSession(req, res, next) {
 
     // Lấy trạng thái đăng ký hiện tại của SV đang đăng nhập
     const studentResult = await query(
-      `SELECT registration_status, updated_at
+      `SELECT registration_status, rejection_reason, updated_at
        FROM students WHERE student_id = $1`,
       [req.user.id]
     );
@@ -40,6 +40,7 @@ async function getActiveSession(req, res, next) {
       has_active_session: true,
       session: activeSession,
       my_registration_status: student?.registration_status || null,
+      my_rejection_reason: student?.rejection_reason || null,
       my_registration_updated_at: student?.updated_at || null,
     });
   } catch (err) {
@@ -151,13 +152,19 @@ async function scanFace(req, res, next) {
         });
       }
 
-      extracted.push({ angle, embedding: aiResult.embedding });
+      // bbox (nếu AI trả) → dùng để GV xem vùng mặt đã cắt thay vì cả khung hình
+      extracted.push({ angle, embedding: aiResult.embedding, bbox: aiResult.bbox || null });
     }
 
-    // --- 4. Ghi DB trong 1 transaction: xóa embedding cũ → ghi mới → set pending ---
+    // --- 4. Ghi DB trong 1 transaction: xóa dữ liệu cũ → ghi embedding + ảnh mới → set pending ---
     await withTransaction(async (client) => {
       await client.query(
         `DELETE FROM face_embeddings WHERE student_id = $1`,
+        [studentId]
+      );
+      // Xóa ảnh đăng ký cũ (nếu đăng ký lại) rồi lưu 5 ảnh mới để GV xem & đối chiếu
+      await client.query(
+        `DELETE FROM face_images WHERE student_id = $1`,
         [studentId]
       );
 
@@ -169,9 +176,20 @@ async function scanFace(req, res, next) {
         );
       }
 
+      // Lưu ảnh gốc + bbox từng góc (base64) — GV sẽ xem vùng mặt đã cắt theo bbox
+      for (const { angle, bbox } of extracted) {
+        const { image } = images.find((it) => it.angle === angle);
+        await client.query(
+          `INSERT INTO face_images (student_id, angle, image, bbox)
+           VALUES ($1, $2, $3, $4)`,
+          [studentId, angle, image, bbox ? JSON.stringify(bbox) : null]
+        );
+      }
+
       await client.query(
         `UPDATE students
          SET registration_status = $1,
+             rejection_reason = NULL,
              updated_at = NOW()
          WHERE student_id = $2`,
         [REGISTRATION_STATUS.PENDING, studentId]
@@ -193,7 +211,7 @@ async function scanFace(req, res, next) {
 async function getMyRegistrationStatus(req, res, next) {
   try {
     const result = await query(
-      `SELECT registration_status, updated_at
+      `SELECT registration_status, rejection_reason, updated_at
        FROM students WHERE student_id = $1`,
       [req.user.id]
     );

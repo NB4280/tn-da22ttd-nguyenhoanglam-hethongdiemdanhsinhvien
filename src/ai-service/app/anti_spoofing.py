@@ -117,19 +117,58 @@ def _try_load_model():
         return False
 
 
+def _predict_liveness(img_bgr: np.ndarray, image_bbox) -> dict:
+    """
+    Chạy các model Silent-Face trên 1 bbox [x, y, w, h] cho trước.
+    Giả định model đã load (`_model` khác None). Trả cùng dạng như check_liveness.
+    """
+    from src.utility import parse_model_name  # type: ignore
+
+    predictor = _model["predictor"]
+    cropper = _model["cropper"]
+    model_dir = _model["model_dir"]
+
+    # Chạy prediction với các model trong thư mục
+    prediction = np.zeros((1, 3))
+    test_speed = 0
+
+    for model_name in os.listdir(model_dir):
+        if not model_name.endswith(".pth"):
+            continue
+        h_input, w_input, model_type, scale = parse_model_name(model_name)
+        params = {
+            "org_img": img_bgr,
+            "bbox": image_bbox,
+            "scale": scale,
+            "out_w": w_input,
+            "out_h": h_input,
+            "crop": True,
+        }
+        if scale is None:
+            params["crop"] = False
+
+        img_cropped = cropper.crop(**params)
+        prediction += predictor.predict(img_cropped, os.path.join(model_dir, model_name))
+        test_speed += 1
+
+    if test_speed == 0:
+        return {"is_real": True, "score": 1.0, "skipped": True}
+
+    label = np.argmax(prediction)
+    # label = 1 → thật, label != 1 → giả
+    score = float(prediction[0][1] / test_speed)
+    is_real = bool(label == 1 and score >= settings.ANTI_SPOOFING_THRESHOLD)
+
+    return {"is_real": is_real, "score": round(score, 4), "skipped": False}
+
+
 def check_liveness(img_bgr: np.ndarray) -> dict:
     """
-    Kiểm tra ảnh có phải khuôn mặt thật không.
-
-    Args:
-        img_bgr: numpy array BGR (từ OpenCV)
+    Kiểm tra ảnh có phải khuôn mặt thật không (tự detect bbox bằng detector của
+    Silent-Face). Dùng cho /extract (đăng ký — 1 mặt).
 
     Returns:
-        {
-            "is_real": bool,
-            "score": float,      # xác suất là thật (0.0 - 1.0)
-            "skipped": bool,     # True nếu model chưa load (bỏ qua check)
-        }
+        { "is_real": bool, "score": float, "skipped": bool }
     """
     global _model, _model_loaded
 
@@ -142,54 +181,48 @@ def check_liveness(img_bgr: np.ndarray) -> dict:
         return {"is_real": True, "score": 1.0, "skipped": True}
 
     try:
-        from src.utility import parse_model_name  # type: ignore
-
-        predictor = _model["predictor"]
-        cropper = _model["cropper"]
-        model_dir = _model["model_dir"]
-
-        image_bbox = predictor.get_bbox(img_bgr)
+        image_bbox = _model["predictor"].get_bbox(img_bgr)
 
         # Không phát hiện khuôn mặt trong ảnh
         if image_bbox is None:
             return {"is_real": False, "score": 0.0, "skipped": False}
 
-        # Chạy prediction với các model trong thư mục
-        prediction = np.zeros((1, 3))
-        test_speed = 0
-
-        for model_name in os.listdir(model_dir):
-            if not model_name.endswith(".pth"):
-                continue
-            h_input, w_input, model_type, scale = parse_model_name(model_name)
-            params = {
-                "org_img": img_bgr,
-                "bbox": image_bbox,
-                "scale": scale,
-                "out_w": w_input,
-                "out_h": h_input,
-                "crop": True,
-            }
-            if scale is None:
-                params["crop"] = False
-
-            img_cropped = cropper.crop(**params)
-            prediction += predictor.predict(img_cropped, os.path.join(model_dir, model_name))
-            test_speed += 1
-
-        if test_speed == 0:
-            return {"is_real": True, "score": 1.0, "skipped": True}
-
-        label = np.argmax(prediction)
-        # label = 1 → thật, label != 1 → giả
-        score = float(prediction[0][1] / test_speed)
-        is_real = bool(label == 1 and score >= settings.ANTI_SPOOFING_THRESHOLD)
-
-        return {"is_real": is_real, "score": round(score, 4), "skipped": False}
+        return _predict_liveness(img_bgr, image_bbox)
 
     except Exception as e:
         print(f"[AntiSpoofing] Lỗi khi check liveness: {e}")
         # Fail open: nếu lỗi thì không chặn người dùng
+        return {"is_real": True, "score": 1.0, "skipped": True}
+
+
+def check_liveness_bbox(img_bgr: np.ndarray, bbox_xyxy: list) -> dict:
+    """
+    Kiểm tra liveness cho 1 khuôn mặt đã biết vị trí (bbox từ InsightFace).
+    Dùng cho /recognize đa mặt — chạy liveness từng mặt mà không cần detect lại.
+
+    Args:
+        img_bgr: ảnh gốc BGR
+        bbox_xyxy: [x1, y1, x2, y2] từ InsightFace
+
+    Returns:
+        { "is_real": bool, "score": float, "skipped": bool }
+    """
+    global _model, _model_loaded
+
+    if not _model_loaded:
+        _try_load_model()
+
+    if not _model_loaded or _model is None:
+        return {"is_real": True, "score": 1.0, "skipped": True}
+
+    try:
+        # Silent-Face cropper cần bbox dạng [x, y, w, h]
+        x1, y1, x2, y2 = bbox_xyxy
+        image_bbox = [int(x1), int(y1), int(x2 - x1), int(y2 - y1)]
+        return _predict_liveness(img_bgr, image_bbox)
+
+    except Exception as e:
+        print(f"[AntiSpoofing] Lỗi khi check liveness (bbox): {e}")
         return {"is_real": True, "score": 1.0, "skipped": True}
 
 

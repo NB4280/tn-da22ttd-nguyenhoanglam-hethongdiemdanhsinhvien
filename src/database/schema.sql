@@ -1,4 +1,5 @@
 -- XÓA nếu đã tồn tại
+DROP TABLE IF EXISTS face_images CASCADE;
 DROP TABLE IF EXISTS face_embeddings CASCADE;
 DROP TABLE IF EXISTS attendance_records CASCADE;
 DROP TABLE IF EXISTS attendance_sessions CASCADE;
@@ -16,8 +17,9 @@ CREATE TABLE users (
   id VARCHAR(20) PRIMARY KEY,
   username VARCHAR(50) UNIQUE NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
-  role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'lecturer', 'student')),
+  role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'manager', 'lecturer', 'student')),
   status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'locked')),
+  must_change_password BOOLEAN NOT NULL DEFAULT false,  -- buộc đổi mật khẩu admin cấp ở lần đăng nhập đầu
   created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
@@ -45,6 +47,7 @@ CREATE TABLE students (
   face_vector JSONB,  -- DEPRECATED: embedding khuôn mặt giờ lưu ở bảng face_embeddings (đa góc). Giữ lại để rollback.
   registration_status VARCHAR(20) NOT NULL DEFAULT 'not_registered'
     CHECK (registration_status IN ('not_registered', 'pending', 'approved', 'rejected')),
+  rejection_reason TEXT,  -- lý do GV yêu cầu đăng ký lại (chỉ có ý nghĩa khi status='rejected')
   approved_by VARCHAR(20),
   updated_at TIMESTAMP,
   FOREIGN KEY (student_id) REFERENCES users(id),
@@ -86,7 +89,9 @@ CREATE TABLE attendance_sessions (
   start_time TIMESTAMP NOT NULL,
   late_threshold INT NOT NULL DEFAULT 15,
   periods INT NOT NULL DEFAULT 3,        -- số tiết của buổi (dùng tính cấm thi theo tín chỉ)
+  label VARCHAR(50),                     -- nhãn phiên (VD "Sáng · Đầu buổi") khi lên lịch theo buổi
   is_active BOOLEAN NOT NULL DEFAULT false,
+  was_opened BOOLEAN NOT NULL DEFAULT false,  -- đã TỪNG được GV mở (phân biệt "GV không mở" vs "SV vắng")
   FOREIGN KEY (class_code) REFERENCES classes(class_code)
 );
 
@@ -131,3 +136,51 @@ CREATE INDEX idx_att_sessions_class       ON attendance_sessions(class_code);
 CREATE INDEX idx_att_records_session      ON attendance_records(session_id);
 CREATE INDEX idx_att_records_student      ON attendance_records(student_id);
 CREATE INDEX idx_face_embeddings_student  ON face_embeddings(student_id);
+
+-- Ảnh khuôn mặt lúc đăng ký (đa góc): 1 SV → 5 dòng, mỗi góc 1 ảnh base64.
+-- Dùng để giảng viên xem & đối chiếu với ảnh hồ sơ (students.avatar_url) khi duyệt.
+CREATE TABLE face_images (
+  image_id   SERIAL PRIMARY KEY,
+  student_id VARCHAR(20) NOT NULL,
+  angle      VARCHAR(20),               -- 'front' | 'left' | 'right' | 'up' | 'down'
+  image      TEXT NOT NULL,             -- ảnh base64 data URI (JPEG ~640×480)
+  bbox       JSONB,                     -- [x1,y1,x2,y2] vùng mặt (pixel ảnh gốc) để GV xem mặt đã cắt
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (student_id) REFERENCES students(student_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_face_images_student ON face_images(student_id);
+
+-- Nhật ký duyệt khuôn mặt: lưu vết mỗi lần GV duyệt/từ chối 1 SV (ai, khi nào, vì sao).
+CREATE TABLE face_review_logs (
+  log_id      SERIAL PRIMARY KEY,
+  student_id  VARCHAR(20) NOT NULL,
+  lecturer_id VARCHAR(20) NOT NULL,
+  action      VARCHAR(20) NOT NULL,      -- 'approve' | 'reject'
+  note        TEXT,                       -- lý do (khi reject)
+  created_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (student_id)  REFERENCES students(student_id)   ON DELETE CASCADE,
+  FOREIGN KEY (lecturer_id) REFERENCES lecturers(lecturer_id)
+);
+CREATE INDEX idx_review_logs_student ON face_review_logs(student_id, created_at DESC);
+
+-- Nhật ký hoạt động (audit log) — ghi các thao tác quản trị quan trọng cho admin xem.
+CREATE TABLE activity_logs (
+  log_id      SERIAL PRIMARY KEY,
+  actor_id    VARCHAR(20),               -- users.id người thực hiện
+  actor_name  VARCHAR(100),              -- username/tên tại thời điểm ghi
+  actor_role  VARCHAR(20),
+  action      VARCHAR(50) NOT NULL,      -- 'create_account' | 'lock_account' | 'open_session' | ...
+  entity_type VARCHAR(30),
+  entity_id   VARCHAR(50),
+  detail      TEXT,
+  created_at  TIMESTAMP NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_activity_logs_created ON activity_logs(created_at DESC);
+CREATE INDEX idx_activity_logs_action  ON activity_logs(action);
+
+-- Cấu hình động do admin chỉnh lúc chạy (key-value). VD: khung giờ mở điểm danh.
+CREATE TABLE app_settings (
+  key        VARCHAR(50) PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);

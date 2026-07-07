@@ -1,8 +1,11 @@
 // Module quản lý buổi điểm danh — dành cho giảng viên
 // GV tạo buổi → mở → SV điểm danh → đóng
 const { query, withTransaction } = require('../config/db');
-const { loadSession, unloadSession } = require('../services/aiService');
-const { REGISTRATION_STATUS, ATTENDANCE_STATUS } = require('../utils/constants');
+const { unloadSession } = require('../services/aiService');
+const { loadGallery } = require('../services/galleryService');
+const { computeOpenWindow, fmtTime, openWindowFields } = require('../utils/sessionWindow');
+const { getAttendanceWindowConfig } = require('../services/settingsService');
+const { logFromReq } = require('../services/activityLog');
 
 // ─── Helper: kiểm tra buổi học có thuộc GV không ─────────────────────────────
 async function getSessionIfOwned(sessionId, lecturerId) {
@@ -30,14 +33,18 @@ async function getMySessions(req, res, next) {
         s.session_date,
         s.start_time,
         s.late_threshold,
+        s.periods,
+        s.label,
         s.is_active,
         co.course_name,
         c.room,
         c.semester,
+        l.full_name AS lecturer_name,
         COUNT(ar.record_id) AS checked_in_count
       FROM attendance_sessions s
       JOIN classes c ON s.class_code = c.class_code
       JOIN courses co ON c.course_code = co.course_code
+      JOIN lecturers l ON c.lecturer_id = l.lecturer_id
       LEFT JOIN attendance_records ar ON s.session_id = ar.session_id
       WHERE c.lecturer_id = $1`;
     const params = [lecturerId];
@@ -47,10 +54,14 @@ async function getMySessions(req, res, next) {
       sql += ` AND s.class_code = $${params.length}`;
     }
 
-    sql += ' GROUP BY s.session_id, co.course_name, c.room, c.semester ORDER BY s.session_date DESC, s.start_time DESC';
+    sql += ' GROUP BY s.session_id, co.course_name, c.room, c.semester, l.full_name ORDER BY s.session_date DESC, s.start_time DESC';
 
     const result = await query(sql, params);
-    res.json({ count: result.rows.length, sessions: result.rows });
+    // Kèm khung giờ mở + có đang trong giờ không, để FE hiển thị/khóa nút mở.
+    const winCfg = await getAttendanceWindowConfig();
+    const now = new Date();
+    const sessions = result.rows.map((s) => ({ ...s, ...openWindowFields(s, winCfg, now) }));
+    res.json({ count: sessions.length, sessions });
   } catch (err) {
     next(err);
   }
@@ -73,49 +84,55 @@ async function openSession(req, res, next) {
       return res.status(409).json({ message: 'Buổi học đã đang mở' });
     }
 
-    // Lấy SV đã ghi danh + đã duyệt, kèm TẤT CẢ embedding đa góc của mỗi SV.
-    // JOIN face_embeddings (không LEFT JOIN) → tự loại SV chưa có embedding nào.
-    const studentsResult = await query(
-      `SELECT
-         s.student_id,
-         s.full_name,
-         json_agg(fe.embedding) AS embeddings
-       FROM class_enrollments ce
-       JOIN students s ON ce.student_id = s.student_id
-       JOIN face_embeddings fe ON fe.student_id = s.student_id
-       WHERE ce.class_code = $1
-         AND s.registration_status = $2
-       GROUP BY s.student_id, s.full_name`,
-      [session.class_code, REGISTRATION_STATUS.APPROVED]
-    );
+    // Chỉ cho MỞ buổi trong khung giờ đã lên lịch (nếu admin bật giới hạn).
+    const winCfg = await getAttendanceWindowConfig();
+    if (winCfg.enabled) {
+      const win = computeOpenWindow(session, winCfg);
+      const now = new Date();
+      if (now < win.openFrom) {
+        return res.status(403).json({
+          message: `Chưa tới giờ điểm danh. Buổi này chỉ mở được từ ${fmtTime(win.openFrom)}`,
+          open_from: win.openFrom.toISOString(),
+          open_until: win.openUntil.toISOString(),
+        });
+      }
+      if (now > win.openUntil) {
+        return res.status(403).json({
+          message: `Đã quá giờ điểm danh. Buổi này chỉ mở được đến ${fmtTime(win.openUntil)}`,
+          open_from: win.openFrom.toISOString(),
+          open_until: win.openUntil.toISOString(),
+        });
+      }
+    }
 
-    const students = studentsResult.rows.map((s) => ({
-      student_id: s.student_id,
-      full_name: s.full_name,
-      embeddings: s.embeddings, // mảng-các-mảng (JSONB), node-pg đã parse sẵn
-    }));
-
-    // Gọi AI Service để load danh sách vào cache
+    // Nạp gallery (SV đã duyệt + đã ghi danh) vào AI cache.
+    let eligibleCount;
     try {
-      await loadSession(Number(sessionId), students);
-    } catch (aiErr) {
-      return res.status(aiErr.statusCode || 502).json({
-        message: `Không thể kết nối AI Service: ${aiErr.message}`,
+      eligibleCount = await loadGallery(sessionId, session.class_code);
+    } catch (err) {
+      // Lớp chưa có SV nào được duyệt → 422 với thông báo rõ (không phải lỗi AI/mạng).
+      if (err.code === 'NO_APPROVED_STUDENTS') {
+        return res.status(422).json({ message: err.message });
+      }
+      // Lỗi kết nối AI Service thật sự.
+      return res.status(err.statusCode || 502).json({
+        message: `Không thể kết nối AI Service: ${err.message}`,
       });
     }
 
-    // Đặt buổi học là active
+    // Đặt buổi học là active + đánh dấu đã từng mở (cho thời khóa biểu SV)
     const updated = await query(
-      `UPDATE attendance_sessions SET is_active = true
+      `UPDATE attendance_sessions SET is_active = true, was_opened = true
        WHERE session_id = $1
        RETURNING *`,
       [sessionId]
     );
 
+    logFromReq(req, { action: 'open_session', entityType: 'session', entityId: sessionId, detail: `Mở phiên điểm danh ${session.class_code} #${sessionId}` });
     res.json({
-      message: `Đã mở buổi điểm danh (${students.length} sinh viên có thể điểm danh)`,
+      message: `Đã mở buổi điểm danh (${eligibleCount} sinh viên có thể điểm danh)`,
       session: updated.rows[0],
-      eligible_students: students.length,
+      eligible_students: eligibleCount,
     });
   } catch (err) {
     next(err);
@@ -165,10 +182,48 @@ async function closeSession(req, res, next) {
       [sessionId]
     );
 
+    logFromReq(req, { action: 'close_session', entityType: 'session', entityId: sessionId, detail: `Đóng phiên điểm danh ${session.class_code} #${sessionId}` });
     res.json({
       message: 'Đã đóng buổi điểm danh',
       session: updated.rows[0],
       summary: stats.rows[0],
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// PATCH /api/lecturer/sessions/:id/reload
+// Nạp lại gallery vào AI cache khi buổi ĐANG mở — dùng khi có SV mới được duyệt
+// khuôn mặt / ghi danh giữa buổi (gallery nạp lúc mở buổi không tự cập nhật).
+async function reloadSession(req, res, next) {
+  try {
+    const lecturerId = req.user.id;
+    const { id: sessionId } = req.params;
+
+    const session = await getSessionIfOwned(sessionId, lecturerId);
+    if (!session) {
+      return res.status(404).json({ message: 'Không tìm thấy buổi học hoặc bạn không có quyền truy cập' });
+    }
+    if (!session.is_active) {
+      return res.status(409).json({ message: 'Buổi học chưa mở' });
+    }
+
+    let eligibleCount;
+    try {
+      eligibleCount = await loadGallery(sessionId, session.class_code);
+    } catch (err) {
+      if (err.code === 'NO_APPROVED_STUDENTS') {
+        return res.status(422).json({ message: err.message });
+      }
+      return res.status(err.statusCode || 502).json({
+        message: `Không thể kết nối AI Service: ${err.message}`,
+      });
+    }
+
+    res.json({
+      message: `Đã nạp lại danh sách (${eligibleCount} sinh viên có thể điểm danh)`,
+      eligible_students: eligibleCount,
     });
   } catch (err) {
     next(err);
@@ -206,8 +261,9 @@ async function getSessionDetail(req, res, next) {
       [sessionId]
     );
 
+    const winCfg = await getAttendanceWindowConfig();
     res.json({
-      session,
+      session: { ...session, ...openWindowFields(session, winCfg) },
       total_students: Number(totalResult.rows[0].total),
       stats: statsResult.rows[0],
     });
@@ -220,5 +276,6 @@ module.exports = {
   getMySessions,
   openSession,
   closeSession,
+  reloadSession,
   getSessionDetail,
 };

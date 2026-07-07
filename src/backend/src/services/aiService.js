@@ -125,6 +125,21 @@ async function extractFace(imageBase64) {
 }
 
 /**
+ * POST /extract — KHÔNG kiểm tra liveness.
+ * Dùng cho ảnh TĨNH hợp lệ (vd ảnh hồ sơ admin tải lên) khi chỉ cần embedding để
+ * ĐỐI CHIẾU, không phải đăng ký. Bật anti-spoofing sẽ khiến ảnh tĩnh bị coi là giả
+ * → không trả embedding. Chỉ dùng nội bộ (không đưa ra cho SV đăng ký).
+ * @param {string} imageBase64
+ * @returns {{ face_detected: boolean, embedding: number[] }}
+ */
+async function extractEmbeddingNoLiveness(imageBase64) {
+  return callAI('/extract', {
+    image: imageBase64,
+    check_liveness: false,
+  });
+}
+
+/**
  * POST /session/load
  * Load danh sách sinh viên + embeddings vào cache của AI Service khi mở buổi học.
  * Mỗi SV có nhiều embedding (đăng ký đa góc) → trường `embeddings` là mảng-các-mảng.
@@ -140,10 +155,24 @@ async function loadSession(sessionId, students) {
 
 /**
  * POST /recognize
- * Nhận diện khuôn mặt trong 1 buổi học
+ * Nhận diện ĐA MẶT trong 1 buổi học — 1 khung hình có thể chứa nhiều SV.
  * @param {string} imageBase64
  * @param {number} sessionId
- * @returns {{ student_id: string, similarity: number, full_name: string, is_real: boolean }}
+ * @returns {{
+ *   success: boolean,
+ *   face_count: number,
+ *   image_width: number,
+ *   image_height: number,
+ *   faces: Array<{
+ *     bbox: number[],            // [x1,y1,x2,y2] theo ảnh gốc
+ *     matched: boolean,
+ *     student_id?: string,
+ *     full_name?: string,
+ *     similarity?: number,
+ *     is_real: boolean,          // kết quả anti-spoofing (chỉ chạy khi matched)
+ *     embedding?: number[]       // chỉ khi matched & is_real → dùng cho học thích nghi
+ *   }>
+ * }}
  */
 async function recognize(imageBase64, sessionId) {
   return callAI('/recognize', {
@@ -162,4 +191,4 @@ async function unloadSession(sessionId) {
   return callAIDelete(`/session/${sessionId}`);
 }
 
-module.exports = { extractFace, loadSession, recognize, unloadSession };
+module.exports = { extractFace, extractEmbeddingNoLiveness, loadSession, recognize, unloadSession };

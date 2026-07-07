@@ -1,6 +1,9 @@
 // Module điểm danh: xử lý check-in realtime + xem/sửa bản ghi
 const { query } = require('../config/db');
 const { recognize } = require('../services/aiService');
+const { loadGallery } = require('../services/galleryService');
+const { openWindowFields } = require('../utils/sessionWindow');
+const { getAttendanceWindowConfig } = require('../services/settingsService');
 const { ATTENDANCE_STATUS, ADAPTIVE } = require('../utils/constants');
 
 // "Học thích nghi": thêm embedding của khung hình điểm danh THÀNH CÔNG + khớp rất
@@ -34,9 +37,77 @@ async function storeAdaptiveEmbedding(studentId, aiResult) {
   }
 }
 
+// Ghi / cập nhật điểm danh cho MỘT sinh viên đã được nhận diện chắc chắn.
+// Trả về { outcome, status, check_in_time } — KHÔNG gửi response (để checkIn gom nhiều mặt).
+//   outcome: 'checked_in' (ghi mới) | 're_checked_in' (vắng→có mặt) | 'already' (đã điểm danh)
+async function recordOneFace(session, face) {
+  const { student_id, full_name } = face;
+
+  // --- Chống điểm danh trùng ---
+  const existingRecord = await query(
+    `SELECT record_id, status, check_in_time
+     FROM attendance_records
+     WHERE session_id = $1 AND student_id = $2`,
+    [session.session_id, student_id]
+  );
+  const prevRecord = existingRecord.rows[0] || null;
+
+  // Đã có mặt / muộn rồi → không ghi lại. Riêng VẮNG (GV chỉnh tay) thì cho quét lại.
+  if (prevRecord && prevRecord.status !== ATTENDANCE_STATUS.ABSENT) {
+    return { outcome: 'already', status: prevRecord.status, check_in_time: prevRecord.check_in_time };
+  }
+
+  // --- Xác định đúng giờ hay muộn ---
+  const now = new Date();
+  const startTime = new Date(session.start_time);
+  const lateThresholdMs = (session.late_threshold || 15) * 60 * 1000;
+  const status = now - startTime > lateThresholdMs
+    ? ATTENDANCE_STATUS.LATE
+    : ATTENDANCE_STATUS.PRESENT;
+
+  // --- Ghi / cập nhật attendance_records ---
+  let record;
+  if (prevRecord) {
+    // SV bị GV đánh VẮNG trước đó → quét mặt điểm danh lại: cập nhật bản ghi cũ.
+    record = await query(
+      `UPDATE attendance_records
+       SET check_in_time = NOW(), status = $1, is_modified = false, note = NULL
+       WHERE record_id = $2
+       RETURNING *`,
+      [status, prevRecord.record_id]
+    );
+  } else {
+    // UNIQUE(session_id, student_id) đảm bảo chống trùng atomic kể cả khi 2 frame
+    // gửi gần như đồng thời vượt qua được pre-check ở trên.
+    try {
+      record = await query(
+        `INSERT INTO attendance_records (session_id, student_id, check_in_time, status, is_modified)
+         VALUES ($1, $2, NOW(), $3, false)
+         RETURNING *`,
+        [session.session_id, student_id, status]
+      );
+    } catch (insertErr) {
+      // 23505 = unique_violation → SV đã được ghi bởi request song song
+      if (insertErr.code === '23505') {
+        return { outcome: 'already', status: null, check_in_time: null };
+      }
+      throw insertErr;
+    }
+  }
+
+  // Học thích nghi: chỉ chạy ở lần ghi thành công (INSERT mới / absent→present).
+  await storeAdaptiveEmbedding(student_id, face);
+
+  return {
+    outcome: prevRecord ? 're_checked_in' : 'checked_in',
+    status,
+    check_in_time: record.rows[0].check_in_time,
+  };
+}
+
 // POST /api/attendance/check-in
-// Nhận ảnh base64 từ camera → AI nhận diện → ghi attendance_records
-// Gọi từ thiết bị GV khi SV ngồi trước camera
+// Nhận ảnh base64 từ camera → AI nhận diện ĐA MẶT → ghi điểm danh nhiều SV/khung.
+// Gọi từ thiết bị GV; nhiều SV có thể cùng vào khung hình.
 // Body: { image, session_id }
 async function checkIn(req, res, next) {
   try {
@@ -64,135 +135,109 @@ async function checkIn(req, res, next) {
       return res.status(403).json({ message: 'Buổi điểm danh này đã đóng' });
     }
 
-    // --- 2. Gọi AI Service nhận diện ---
+    // --- 2. Gọi AI Service nhận diện (đa mặt) ---
+    // Self-heal: cache gallery ở AI có thể mất (AI restart / hết TTL / buổi >4h).
+    // Khi đó recognize trả 404 → tự nạp lại gallery rồi thử lại 1 lần, thay vì
+    // bắt GV phải đóng/mở lại buổi.
     let aiResult;
     try {
       aiResult = await recognize(image, Number(session_id));
     } catch (aiErr) {
-      return res.status(aiErr.statusCode || 502).json({
-        message: aiErr.message || 'Lỗi khi gọi AI Service',
-      });
-    }
-
-    // Không phát hiện khuôn mặt
-    if (!aiResult.face_detected) {
-      return res.json({
-        success: false,
-        face_detected: false,
-        message: 'Không phát hiện khuôn mặt. Vui lòng nhìn thẳng vào camera',
-      });
-    }
-
-    // Phát hiện ảnh giả
-    if (!aiResult.is_real) {
-      return res.json({
-        success: false,
-        face_detected: true,
-        is_real: false,
-        message: 'Phát hiện ảnh giả mạo',
-      });
-    }
-
-    // Không khớp sinh viên nào
-    if (!aiResult.matched) {
-      return res.json({
-        success: false,
-        face_detected: true,
-        is_real: true,
-        matched: false,
-        message: 'Không nhận ra sinh viên nào trong buổi học này',
-      });
-    }
-
-    const { student_id, full_name, similarity } = aiResult;
-
-    // --- 3. Chống điểm danh trùng ---
-    const existingRecord = await query(
-      `SELECT record_id, status, check_in_time
-       FROM attendance_records
-       WHERE session_id = $1 AND student_id = $2`,
-      [session_id, student_id]
-    );
-
-    const prevRecord = existingRecord.rows[0] || null;
-
-    // Đã có mặt / muộn rồi → chặn điểm danh trùng.
-    // Riêng trạng thái VẮNG (do GV chỉnh tay) thì CHO PHÉP quét lại để điểm danh:
-    // record sẽ được cập nhật ở bước 5 thay vì chèn mới.
-    if (prevRecord && prevRecord.status !== ATTENDANCE_STATUS.ABSENT) {
-      return res.json({
-        success: false,
-        already_checked_in: true,
-        student_id,
-        full_name,
-        previous_record: prevRecord,
-        message: `${full_name} đã điểm danh trước đó`,
-      });
-    }
-
-    // --- 4. Xác định đúng giờ hay muộn ---
-    const now = new Date();
-    const startTime = new Date(session.start_time);
-    const lateThresholdMs = (session.late_threshold || 15) * 60 * 1000;
-    const status = now - startTime > lateThresholdMs
-      ? ATTENDANCE_STATUS.LATE
-      : ATTENDANCE_STATUS.PRESENT;
-
-    // --- 5. Ghi / cập nhật attendance_records ---
-    let record;
-    if (prevRecord) {
-      // SV trước đó bị GV đánh VẮNG → quét mặt để điểm danh lại:
-      // cập nhật bản ghi cũ thành có mặt/muộn, xoá dấu chỉnh tay & ghi chú vắng.
-      record = await query(
-        `UPDATE attendance_records
-         SET check_in_time = NOW(), status = $1, is_modified = false, note = NULL
-         WHERE record_id = $2
-         RETURNING *`,
-        [status, prevRecord.record_id]
-      );
-    } else {
-      // UNIQUE(session_id, student_id) đảm bảo chống trùng atomic kể cả khi 2 frame
-      // gửi gần như đồng thời vượt qua được pre-check ở bước 3.
-      try {
-        record = await query(
-          `INSERT INTO attendance_records (session_id, student_id, check_in_time, status, is_modified)
-           VALUES ($1, $2, NOW(), $3, false)
-           RETURNING *`,
-          [session_id, student_id, status]
-        );
-      } catch (insertErr) {
-        // 23505 = unique_violation → SV đã được ghi điểm danh bởi một request song song
-        if (insertErr.code === '23505') {
-          return res.json({
-            success: false,
-            already_checked_in: true,
-            student_id,
-            full_name,
-            message: `${full_name} đã điểm danh trước đó`,
+      if (aiErr.statusCode === 404) {
+        try {
+          await loadGallery(session_id, session.class_code);
+          aiResult = await recognize(image, Number(session_id));
+        } catch (reloadErr) {
+          // Lớp không còn SV duyệt → 422 rõ ràng; còn lại là lỗi AI/mạng.
+          if (reloadErr.code === 'NO_APPROVED_STUDENTS') {
+            return res.status(422).json({ message: reloadErr.message });
+          }
+          return res.status(reloadErr.statusCode || 502).json({
+            message: reloadErr.message || 'Lỗi khi gọi AI Service',
           });
         }
-        throw insertErr;
+      } else {
+        return res.status(aiErr.statusCode || 502).json({
+          message: aiErr.message || 'Lỗi khi gọi AI Service',
+        });
       }
     }
 
-    // Học thích nghi: chỉ chạy ở lần điểm danh thành công (INSERT mới / absent→present),
-    // KHÔNG chạy ở nhánh "đã điểm danh" (đã return sớm) → ~1 ảnh auto / SV / buổi.
-    await storeAdaptiveEmbedding(student_id, aiResult);
+    const aiFaces = Array.isArray(aiResult.faces) ? aiResult.faces : [];
+
+    // Không phát hiện khuôn mặt nào
+    if (aiFaces.length === 0) {
+      return res.json({
+        success: false,
+        face_count: 0,
+        faces: [],
+        image_width: aiResult.image_width || 0,
+        image_height: aiResult.image_height || 0,
+        message: 'Không phát hiện khuôn mặt trong khung hình',
+      });
+    }
+
+    // --- 3. Dedup trong khung: cùng SV xuất hiện >1 mặt → giữ mặt similarity cao nhất ---
+    const bestByStudent = new Map(); // student_id → face
+    for (const f of aiFaces) {
+      if (f.matched && f.is_real && f.student_id) {
+        const prev = bestByStudent.get(f.student_id);
+        if (!prev || (f.similarity || 0) > (prev.similarity || 0)) {
+          bestByStudent.set(f.student_id, f);
+        }
+      }
+    }
+
+    // --- 4. Xử lý từng mặt → dựng kết quả trả về (kèm bbox để vẽ khung) ---
+    const faces = [];
+    let newlyRecorded = 0;
+    for (const f of aiFaces) {
+      // Mặt lạ (không khớp SV nào)
+      if (!f.matched || !f.student_id) {
+        faces.push({ bbox: f.bbox, matched: false, reason: 'unknown' });
+        continue;
+      }
+      // Khớp SV nhưng là ảnh giả
+      if (!f.is_real) {
+        faces.push({
+          bbox: f.bbox, matched: true, is_real: false, reason: 'spoof',
+          student_id: f.student_id, full_name: f.full_name,
+        });
+        continue;
+      }
+      // Mặt trùng SV không phải mặt tốt nhất trong khung → bỏ ghi, đánh dấu duplicate
+      if (bestByStudent.get(f.student_id) !== f) {
+        faces.push({
+          bbox: f.bbox, matched: true, is_real: true, reason: 'duplicate',
+          student_id: f.student_id, full_name: f.full_name,
+        });
+        continue;
+      }
+
+      // Ghi điểm danh cho SV này
+      const r = await recordOneFace(session, f);
+      if (r.outcome === 'checked_in' || r.outcome === 're_checked_in') newlyRecorded += 1;
+      faces.push({
+        bbox: f.bbox,
+        matched: true,
+        is_real: true,
+        student_id: f.student_id,
+        full_name: f.full_name,
+        similarity: f.similarity,
+        status: r.status,
+        check_in_time: r.check_in_time,
+        outcome: r.outcome, // 'checked_in' | 're_checked_in' | 'already'
+        reason: r.outcome,
+      });
+    }
 
     res.json({
       success: true,
-      face_detected: true,
-      is_real: true,
-      matched: true,
-      re_checked_in: Boolean(prevRecord), // true nếu là quét lại sau khi bị đánh vắng
-      student_id,
-      full_name,
-      similarity,
-      status,
-      check_in_time: record.rows[0].check_in_time,
-      message: status === ATTENDANCE_STATUS.LATE
-        ? `${full_name} — Điểm danh MUỘN`
-        : `${full_name} — Có mặt`,
+      face_count: aiFaces.length,
+      newly_recorded: newlyRecorded,
+      image_width: aiResult.image_width || 0,
+      image_height: aiResult.image_height || 0,
+      faces,
     });
   } catch (err) {
     next(err);
@@ -252,8 +297,9 @@ async function getSessionRecords(req, res, next) {
       { present: 0, late: 0, absent: 0 }
     );
 
+    const winCfg = await getAttendanceWindowConfig();
     res.json({
-      session: sessionResult.rows[0],
+      session: { ...sessionResult.rows[0], ...openWindowFields(sessionResult.rows[0], winCfg) },
       stats,
       total: recordsResult.rows.length,
       records: recordsResult.rows,
